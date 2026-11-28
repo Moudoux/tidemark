@@ -38,6 +38,10 @@ services:
       # TIDEMARK_OIDC_SCOPES: openid profile email
       # Trust a private CA (in addition to the usual roots) for the issuer:
       # TIDEMARK_OIDC_CA_FILE: /run/secrets/lan_ca.pem
+      # Give everyone the provider lets in their own account (off by default),
+      # optionally only members of these groups:
+      # TIDEMARK_OIDC_AUTO_REGISTER: "true"
+      # TIDEMARK_OIDC_ALLOWED_GROUPS: tidemark
       # Only show single sign-on on the login page, once it's linked:
       # TIDEMARK_PASSKEY_LOGIN: "false"
       # Timezone used for "today" in MCP tools.

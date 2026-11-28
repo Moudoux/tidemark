@@ -13,11 +13,11 @@ use axum::{
 };
 use base64::Engine;
 use openidconnect::{
-    AccessToken, Audience, EndUserEmail, IssuerUrl, JsonWebKeyId, Nonce, PrivateSigningKey,
-    StandardClaims, SubjectIdentifier,
+    AccessToken, AdditionalClaims, Audience, EndUserEmail, EndUserUsername, IdToken, IdTokenClaims,
+    IssuerUrl, JsonWebKeyId, Nonce, PrivateSigningKey, StandardClaims, SubjectIdentifier,
     core::{
-        CoreEdDsaPrivateSigningKey, CoreIdToken, CoreIdTokenClaims, CoreJsonWebKeySet,
-        CoreJwsSigningAlgorithm,
+        CoreEdDsaPrivateSigningKey, CoreGenderClaim, CoreJsonWebKeySet,
+        CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
     },
 };
 use rand::RngCore;
@@ -43,14 +43,31 @@ const ORIGIN: &str = "http://localhost:8080";
 // Mock provider
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Grant {
     sub: String,
     /// The nonce to put in the ID token (normally the one from the request).
     nonce: String,
     challenge: String,
     email: String,
+    username: Option<String>,
+    groups: Option<Vec<String>>,
 }
+
+/// The `groups` claim, as Pocket ID sends it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct GroupsClaim {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups: Option<Vec<String>>,
+}
+impl AdditionalClaims for GroupsClaim {}
+
+type MockIdToken = IdToken<
+    GroupsClaim,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJwsSigningAlgorithm,
+>;
 
 #[derive(Clone)]
 struct Mock {
@@ -141,17 +158,18 @@ async fn token(
     }
     let now = chrono::Utc::now();
     let access = AccessToken::new("access-token".into());
-    let claims = CoreIdTokenClaims::new(
+    let claims = IdTokenClaims::new(
         IssuerUrl::new(m.issuer.clone()).unwrap(),
         vec![Audience::new(CLIENT_ID.into())],
         now + chrono::Duration::minutes(5),
         now,
         StandardClaims::new(SubjectIdentifier::new(g.sub))
-            .set_email(Some(EndUserEmail::new(g.email))),
-        Default::default(),
+            .set_email(Some(EndUserEmail::new(g.email)))
+            .set_preferred_username(g.username.map(EndUserUsername::new)),
+        GroupsClaim { groups: g.groups },
     )
     .set_nonce(Some(Nonce::new(g.nonce)));
-    let id_token = CoreIdToken::new(
+    let id_token = MockIdToken::new(
         claims,
         &m.key(),
         CoreJwsSigningAlgorithm::EdDsa,
@@ -223,15 +241,27 @@ fn config(issuer: &str, setup_token: Option<&str>, passkey_login: bool) -> Confi
             scopes: vec!["openid".into(), "profile".into(), "email".into()],
             provider_name: "Pocket ID".into(),
             ca_file: None,
+            auto_register: false,
+            allowed_groups: vec![],
         }),
     }
 }
 
 async fn harness_with(setup_token: Option<&str>, passkey_login: bool) -> Harness {
+    harness_custom(setup_token, passkey_login, |_| {}).await
+}
+
+/// `tweak` adjusts the single sign-on settings (auto-register, groups).
+async fn harness_custom(
+    setup_token: Option<&str>,
+    passkey_login: bool,
+    tweak: impl FnOnce(&mut OidcConfig),
+) -> Harness {
     let mock = spawn_mock().await;
     let dir = std::env::temp_dir().join(format!("tidemark-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut cfg = config(&mock.issuer, setup_token, passkey_login);
+    tweak(cfg.oidc.as_mut().unwrap());
     cfg.database_url = format!("sqlite://{}", dir.join("t.db").display());
     let db = Db::connect(&cfg.database_url).await.unwrap();
     let provider =
@@ -378,6 +408,24 @@ impl Harness {
                     nonce,
                     challenge,
                     email: format!("{sub}@example.com"),
+                    ..Default::default()
+                },
+            )
+            .await;
+        self.callback(&flow, &code, &state).await
+    }
+
+    /// A round trip where the provider's ID token carries `grant`'s claims.
+    async fn round_trip_as(&self, body: Value, session: Option<&str>, grant: Grant) -> Reply {
+        let (flow, state, nonce, challenge) = self.start(body, session).await;
+        let code = random_token(12);
+        self.mock
+            .grant(
+                &code,
+                Grant {
+                    nonce,
+                    challenge,
+                    ..grant
                 },
             )
             .await;
@@ -434,6 +482,7 @@ async fn state_mismatch_is_rejected() {
                 nonce,
                 challenge,
                 email: "a@example.com".into(),
+                ..Default::default()
             },
         )
         .await;
@@ -463,6 +512,7 @@ async fn nonce_mismatch_is_rejected() {
                 nonce: "replayed-nonce".into(),
                 challenge,
                 email: "a@example.com".into(),
+                ..Default::default()
             },
         )
         .await;
@@ -680,6 +730,7 @@ async fn setup_flow_started_twice_creates_one_owner() {
                     nonce,
                     challenge,
                     email: format!("{sub}@example.com"),
+                    ..Default::default()
                 },
             )
             .await;
@@ -817,4 +868,598 @@ async fn upgrade_from_v1_keeps_everything() {
         b"secret"
     );
     assert!(db.list_oidc_identities("u1").await.unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Auto-registration and allowed groups
+// ---------------------------------------------------------------------------
+
+fn who(sub: &str, username: Option<&str>, email: &str) -> Grant {
+    Grant {
+        sub: sub.into(),
+        email: email.into(),
+        username: username.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+async fn auto_harness() -> Harness {
+    harness_custom(None, true, |o| o.auto_register = true).await
+}
+
+async fn username_of(h: &Harness, session: &str) -> (String, String) {
+    let s = h.get("/api/auth/status", Some(session)).await;
+    (
+        s.body["user"]["id"].as_str().unwrap().to_string(),
+        s.body["user"]["username"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn auto_register_off_creates_nothing() {
+    let h = harness().await;
+    h.make_user("owner").await;
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            who("new", Some("bob"), "bob@x"),
+        )
+        .await;
+    assert_eq!(r.location(), "/?sso_error=not_linked");
+    assert!(session_cookie(&r).is_none());
+    assert_eq!(h.state.db.count_users().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn auto_register_creates_a_separate_empty_account() {
+    let h = auto_harness().await;
+    let owner = h.make_user("owner").await;
+    let sealed = h
+        .state
+        .cipher
+        .encrypt_json(
+            &format!("entry:{owner}:2026-11-01"),
+            &json!({ "mood": 2, "journal": "owner's day" }),
+        )
+        .unwrap();
+    h.state
+        .db
+        .upsert_entry(&owner, "2026-11-01", sealed)
+        .await
+        .unwrap();
+
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            who("new-sub", Some("Bob"), "bob@example.com"),
+        )
+        .await;
+    assert_eq!(r.location(), "/");
+    let session = session_cookie(&r).expect("session");
+    let (id, username) = username_of(&h, &session).await;
+    assert_ne!(id, owner);
+    assert_eq!(username, "bob");
+    assert_eq!(h.state.db.count_users().await.unwrap(), 2);
+
+    // Their own, empty diary.
+    let list = h
+        .get("/api/entries?from=2026-01-01&to=2026-12-31", Some(&session))
+        .await;
+    assert_eq!(list.body, json!([]));
+    assert_eq!(
+        h.get("/api/entries/2026-11-01", Some(&session))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // The identity is linked (email stored encrypted, shown back as the label).
+    let ids = h.get("/api/auth/oidc/identities", Some(&session)).await;
+    assert_eq!(ids.body[0]["label"], "bob@example.com");
+    let raw = h.state.db.list_oidc_identities(&id).await.unwrap();
+    assert!(!String::from_utf8_lossy(&raw[0].label).contains("bob@example.com"));
+
+    // Signing in again reuses the account.
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            who("new-sub", Some("bob"), "bob@example.com"),
+        )
+        .await;
+    let (again, _) = username_of(&h, &session_cookie(&r).unwrap()).await;
+    assert_eq!(again, id);
+    assert_eq!(h.state.db.count_users().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn auto_register_never_makes_the_first_account() {
+    let h = auto_harness().await;
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            who("s", Some("bob"), "b@x"),
+        )
+        .await;
+    assert_eq!(r.location(), "/?sso_error=not_set_up");
+    assert!(session_cookie(&r).is_none());
+    assert_eq!(h.state.db.count_users().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn auto_register_username_collisions_and_fallbacks() {
+    let h = auto_harness().await;
+    h.make_user("bob").await;
+    let mut names = vec![];
+    for (sub, username, email) in [
+        ("s1", Some("bob"), "x1@example.com"),
+        ("s2", Some("BOB"), "x2@example.com"),
+        ("s3", None, "carol.k@example.com"),
+        ("8d0c-SUB", None, ""),
+    ] {
+        let r = h
+            .round_trip_as(json!({ "mode": "login" }), None, who(sub, username, email))
+            .await;
+        names.push(username_of(&h, &session_cookie(&r).unwrap()).await.1);
+    }
+    assert_eq!(names, ["bob-2", "bob-3", "carol.k", "8d0c-sub"]);
+}
+
+#[tokio::test]
+async fn no_takeover_through_a_matching_email_or_username() {
+    let h = auto_harness().await;
+    let owner = h.make_user("alex").await;
+    let owner_session = h.session_for(&owner).await;
+    // The owner's own identity uses alex@example.com.
+    h.round_trip_as(
+        json!({ "mode": "link" }),
+        Some(&owner_session),
+        who("owner-sub", Some("alex"), "alex@example.com"),
+    )
+    .await;
+    let req = Request::put("/api/entries/2026-11-01")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &owner_session)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "mood": 5, "journal": "private" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(h.send(req).await.status, StatusCode::OK);
+
+    // A different subject claiming the same username and email.
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            who("attacker-sub", Some("alex"), "alex@example.com"),
+        )
+        .await;
+    let session = session_cookie(&r).unwrap();
+    let (id, username) = username_of(&h, &session).await;
+    assert_ne!(id, owner);
+    assert_eq!(username, "alex-2");
+    assert_eq!(
+        h.get("/api/entries/2026-11-01", Some(&session))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Without auto-registration it simply isn't linked.
+    let h2 = harness().await;
+    let o2 = h2.make_user("alex").await;
+    let s2 = h2.session_for(&o2).await;
+    h2.round_trip_as(
+        json!({ "mode": "link" }),
+        Some(&s2),
+        who("owner-sub", Some("alex"), "alex@example.com"),
+    )
+    .await;
+    let r = h2
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            who("attacker-sub", Some("alex"), "alex@example.com"),
+        )
+        .await;
+    assert_eq!(r.location(), "/?sso_error=not_linked");
+}
+
+#[tokio::test]
+async fn allowed_groups_gate_every_sign_in() {
+    let h = harness_custom(None, true, |o| {
+        o.auto_register = true;
+        o.allowed_groups = vec!["tidemark".into(), "family".into()];
+        o.scopes.push("groups".into());
+    })
+    .await;
+    let owner = h.make_user("owner").await;
+    let owner_session = h.session_for(&owner).await;
+
+    let in_group = |sub: &str, groups: &[&str]| Grant {
+        groups: Some(groups.iter().map(|g| g.to_string()).collect()),
+        ..who(sub, Some(sub), &format!("{sub}@x"))
+    };
+
+    // Linking without a group is refused too.
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "link" }),
+            Some(&owner_session),
+            in_group("owner-sub", &["other"]),
+        )
+        .await;
+    assert_eq!(r.location(), "/settings?sso_error=group");
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "link" }),
+            Some(&owner_session),
+            in_group("owner-sub", &["family"]),
+        )
+        .await;
+    assert_eq!(r.location(), "/settings?sso=linked");
+
+    // A linked identity that has since left the groups can't sign in.
+    let r = h
+        .round_trip_as(json!({ "mode": "login" }), None, in_group("owner-sub", &[]))
+        .await;
+    assert_eq!(r.location(), "/?sso_error=group");
+    assert!(session_cookie(&r).is_none());
+
+    // Auto-registration: no groups claim at all → refused, nothing created.
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            who("stranger", Some("stranger"), "s@x"),
+        )
+        .await;
+    assert_eq!(r.location(), "/?sso_error=group");
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            in_group("stranger", &["nope"]),
+        )
+        .await;
+    assert_eq!(r.location(), "/?sso_error=group");
+    assert_eq!(h.state.db.count_users().await.unwrap(), 1);
+
+    // In an allowed group → account created.
+    let r = h
+        .round_trip_as(
+            json!({ "mode": "login" }),
+            None,
+            in_group("friend", &["x", "tidemark"]),
+        )
+        .await;
+    assert_eq!(r.location(), "/");
+    assert_eq!(h.state.db.count_users().await.unwrap(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Isolation between users
+// ---------------------------------------------------------------------------
+
+async fn put_entry(h: &Harness, auth: (&str, &str), day: &str, journal: &str) -> StatusCode {
+    let req = Request::put(format!("/api/entries/{day}"))
+        .header(header::ORIGIN, ORIGIN)
+        .header(auth.0, auth.1)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "mood": 3, "journal": journal }).to_string(),
+        ))
+        .unwrap();
+    h.send(req).await.status
+}
+
+async fn delete(h: &Harness, auth: (&str, &str), path: &str) -> StatusCode {
+    let req = Request::delete(path)
+        .header(header::ORIGIN, ORIGIN)
+        .header(auth.0, auth.1)
+        .body(Body::empty())
+        .unwrap();
+    h.send(req).await.status
+}
+
+async fn get_with(h: &Harness, auth: (&str, &str), path: &str) -> Reply {
+    h.send(
+        Request::get(path)
+            .header(auth.0, auth.1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+async fn mcp(h: &Harness, bearer: &str, name: &str, args: Value) -> String {
+    let req = Request::post("/mcp")
+        .header(header::AUTHORIZATION, bearer)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } })
+                .to_string(),
+        ))
+        .unwrap();
+    let r = h.send(req).await;
+    assert_eq!(r.status, StatusCode::OK);
+    r.body.to_string()
+}
+
+#[tokio::test]
+async fn users_are_isolated_over_rest() {
+    let h = harness().await;
+    let a = h.make_user("a").await;
+    let b = h.make_user("b").await;
+    let sa = h.session_for(&a).await;
+    let sb = h.session_for(&b).await;
+    let ca = (header::COOKIE.as_str(), sa.as_str());
+    let cb = (header::COOKIE.as_str(), sb.as_str());
+
+    assert_eq!(
+        put_entry(&h, ca, "2026-11-01", "alpha-secret").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_entry(&h, cb, "2026-11-01", "bravo-secret").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_entry(&h, cb, "2026-11-02", "bravo-only").await,
+        StatusCode::OK
+    );
+
+    // Reads only ever show the caller's own data.
+    let one = get_with(&h, ca, "/api/entries/2026-11-01").await;
+    assert_eq!(one.body["journal"], "alpha-secret");
+    for path in [
+        "/api/entries?from=2026-11-01&to=2026-11-30",
+        "/api/days",
+        "/api/summary?from=2026-11-01&to=2026-11-30&today=2026-11-30",
+        "/api/export",
+    ] {
+        let body = get_with(&h, ca, path).await.body.to_string();
+        assert!(!body.contains("bravo"), "{path} leaked: {body}");
+        assert!(
+            !body.contains("2026-11-02"),
+            "{path} leaked B's date: {body}"
+        );
+    }
+    assert_eq!(
+        get_with(&h, ca, "/api/entries/2026-11-02").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Writes and deletes only touch the caller's own row.
+    assert_eq!(
+        put_entry(&h, ca, "2026-11-01", "alpha-edited").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        delete(&h, ca, "/api/entries/2026-11-01").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        delete(&h, ca, "/api/entries/2026-11-02").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get_with(&h, cb, "/api/entries/2026-11-01").await.body["journal"],
+        "bravo-secret"
+    );
+    assert_eq!(
+        get_with(&h, cb, "/api/entries/2026-11-02").await.body["journal"],
+        "bravo-only"
+    );
+
+    // Profile changes stay with the caller.
+    let req = Request::put("/api/profile")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &sa)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "display_name": "Alpha" }).to_string()))
+        .unwrap();
+    assert_eq!(h.send(req).await.status, StatusCode::OK);
+    assert_eq!(
+        h.state.db.get_user(&b).await.unwrap().unwrap().display_name,
+        "b"
+    );
+
+    // Passkeys, API keys and SSO identities of B are invisible and untouchable to A.
+    h.state
+        .db
+        .insert_passkey(
+            "b-pk",
+            &b,
+            "B's key",
+            h.state.cipher.encrypt("passkey:b-pk", b"{}").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_with(&h, ca, "/api/passkeys").await.body, json!([]));
+    assert_eq!(
+        delete(&h, ca, "/api/passkeys/b-pk").await,
+        StatusCode::NOT_FOUND
+    );
+    let req = Request::patch("/api/passkeys/b-pk")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &sa)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "name": "pwned" }).to_string()))
+        .unwrap();
+    assert_eq!(h.send(req).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        h.state.db.list_passkeys(&b).await.unwrap()[0].name,
+        "B's key"
+    );
+
+    let kb = h
+        .post(
+            "/api/keys",
+            json!({ "name": "B", "scope": "read" }),
+            Some(&sb),
+        )
+        .await;
+    let kb_id = kb.body["id"].as_str().unwrap().to_string();
+    assert_eq!(get_with(&h, ca, "/api/keys").await.body, json!([]));
+    assert_eq!(
+        delete(&h, ca, &format!("/api/keys/{kb_id}")).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get_with(&h, cb, "/api/keys").await.body[0]["id"],
+        kb_id.as_str()
+    );
+
+    h.round_trip(json!({ "mode": "link" }), Some(&sb), "b-sub")
+        .await;
+    let b_ident = get_with(&h, cb, "/api/auth/oidc/identities").await.body[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        get_with(&h, ca, "/api/auth/oidc/identities").await.body,
+        json!([])
+    );
+    assert_eq!(
+        delete(&h, ca, &format!("/api/auth/oidc/identities/{b_ident}")).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // Signing out A doesn't touch B's session.
+    h.post("/api/auth/logout", json!(null), Some(&sa)).await;
+    assert_eq!(
+        get_with(&h, ca, "/api/days").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(get_with(&h, cb, "/api/days").await.status, StatusCode::OK);
+}
+
+async fn rw_key(h: &Harness, session: &str) -> String {
+    let r = h
+        .post(
+            "/api/keys",
+            json!({ "name": "k", "scope": "readwrite" }),
+            Some(session),
+        )
+        .await;
+    format!("Bearer {}", r.body["key"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn users_are_isolated_over_api_keys_and_mcp() {
+    let h = harness().await;
+    let a = h.make_user("a").await;
+    let b = h.make_user("b").await;
+    let sa = h.session_for(&a).await;
+    let sb = h.session_for(&b).await;
+    let ca = (header::COOKIE.as_str(), sa.as_str());
+    let cb = (header::COOKIE.as_str(), sb.as_str());
+    let today = chrono::Local::now().date_naive().to_string();
+    assert_eq!(
+        put_entry(&h, ca, &today, "alpha-secret").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_entry(&h, cb, &today, "bravo-secret").await,
+        StatusCode::OK
+    );
+
+    let ka = rw_key(&h, &sa).await;
+    let kb = rw_key(&h, &sb).await;
+    let ba = (header::AUTHORIZATION.as_str(), ka.as_str());
+
+    // REST with A's key.
+    let body = get_with(&h, ba, &format!("/api/entries?from={today}&to={today}"))
+        .await
+        .body
+        .to_string();
+    assert!(
+        body.contains("alpha-secret") && !body.contains("bravo"),
+        "{body}"
+    );
+    assert_eq!(
+        put_entry(&h, ba, &today, "alpha-by-key").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get_with(&h, cb, &format!("/api/entries/{today}"))
+            .await
+            .body["journal"],
+        "bravo-secret"
+    );
+    // API keys can't manage keys at all, let alone B's.
+    assert_eq!(
+        get_with(&h, ba, "/api/keys").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_with(&h, ba, "/api/export").await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // MCP with A's key: every read tool sees only A.
+    for (tool, args) in [
+        ("get_context", json!({})),
+        ("list_entries", json!({ "from": today, "to": today })),
+        ("get_entry", json!({ "date": today })),
+        ("mood_summary", json!({ "period": "week" })),
+    ] {
+        let out = mcp(&h, &ka, tool, args).await;
+        assert!(!out.contains("bravo"), "{tool} leaked: {out}");
+    }
+    assert!(
+        mcp(&h, &ka, "get_entry", json!({ "date": today }))
+            .await
+            .contains("alpha-by-key")
+    );
+
+    // MCP writes land in A's diary only.
+    mcp(
+        &h,
+        &ka,
+        "log_entry",
+        json!({ "date": "2026-10-10", "mood": 4, "journal": "alpha-mcp" }),
+    )
+    .await;
+    mcp(
+        &h,
+        &ka,
+        "add_journal_note",
+        json!({ "date": today, "note": "alpha-note" }),
+    )
+    .await;
+    assert_eq!(
+        get_with(&h, cb, "/api/entries/2026-10-10").await.status,
+        StatusCode::NOT_FOUND
+    );
+    let b_today = get_with(&h, cb, &format!("/api/entries/{today}"))
+        .await
+        .body
+        .to_string();
+    assert!(!b_today.contains("alpha"), "{b_today}");
+    assert!(
+        mcp(
+            &h,
+            &kb,
+            "list_entries",
+            json!({ "from": "2026-01-01", "to": today })
+        )
+        .await
+        .contains("bravo-secret")
+    );
+    assert!(
+        !mcp(
+            &h,
+            &kb,
+            "list_entries",
+            json!({ "from": "2026-01-01", "to": today })
+        )
+        .await
+        .contains("alpha")
+    );
 }

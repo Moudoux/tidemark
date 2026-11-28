@@ -35,6 +35,11 @@ pub struct OidcConfig {
     /// Extra PEM CA certificates trusted (in addition to the default roots)
     /// when talking to the issuer.
     pub ca_file: Option<PathBuf>,
+    /// Create an account on the spot for an identity nobody has linked yet
+    /// (never the first account: that stays with first-run setup).
+    pub auto_register: bool,
+    /// If not empty, every sign-in needs at least one of these in the ID token's `groups`.
+    pub allowed_groups: Vec<String>,
 }
 
 // Never print the client secret, not even in a debug log of the config.
@@ -47,6 +52,8 @@ impl std::fmt::Debug for OidcConfig {
             .field("scopes", &self.scopes)
             .field("provider_name", &self.provider_name)
             .field("ca_file", &self.ca_file)
+            .field("auto_register", &self.auto_register)
+            .field("allowed_groups", &self.allowed_groups)
             .finish()
     }
 }
@@ -76,6 +83,23 @@ fn parse_scopes(raw: Option<&str>) -> Vec<String> {
     scopes
 }
 
+fn parse_groups(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ask for group membership only when it's checked.
+fn with_groups_scope(mut scopes: Vec<String>, allowed_groups: &[String]) -> Vec<String> {
+    if !allowed_groups.is_empty() && !scopes.iter().any(|s| s == "groups") {
+        scopes.push("groups".into());
+    }
+    scopes
+}
+
 impl OidcConfig {
     fn from_env() -> Result<Option<Self>> {
         let Some(issuer) = var("TIDEMARK_OIDC_ISSUER") else {
@@ -88,6 +112,11 @@ impl OidcConfig {
         if url.scheme() != "https" {
             tracing::warn!("TIDEMARK_OIDC_ISSUER is not https; only do this for local testing");
         }
+        let allowed_groups = parse_groups(var("TIDEMARK_OIDC_ALLOWED_GROUPS").as_deref());
+        let scopes = with_groups_scope(
+            parse_scopes(var("TIDEMARK_OIDC_SCOPES").as_deref()),
+            &allowed_groups,
+        );
         Ok(Some(Self {
             issuer,
             client_id: var("TIDEMARK_OIDC_CLIENT_ID")
@@ -95,9 +124,11 @@ impl OidcConfig {
             client_secret: var_or_file("TIDEMARK_OIDC_CLIENT_SECRET")?.context(
                 "TIDEMARK_OIDC_ISSUER is set, so TIDEMARK_OIDC_CLIENT_SECRET (or _FILE) is required",
             )?,
-            scopes: parse_scopes(var("TIDEMARK_OIDC_SCOPES").as_deref()),
+            scopes,
             provider_name: var("TIDEMARK_OIDC_PROVIDER_NAME").unwrap_or_else(|| "SSO".into()),
             ca_file: var("TIDEMARK_OIDC_CA_FILE").map(PathBuf::from),
+            auto_register: bool_var("TIDEMARK_OIDC_AUTO_REGISTER", false)?,
+            allowed_groups,
         }))
     }
 }
@@ -210,6 +241,25 @@ mod tests {
         assert_eq!(
             parse_scopes(Some("openid email openid")),
             ["openid", "email"]
+        );
+    }
+
+    #[test]
+    fn groups_scope_only_when_groups_are_checked() {
+        assert!(parse_groups(None).is_empty());
+        let groups = parse_groups(Some(" tidemark, family ,,"));
+        assert_eq!(groups, ["tidemark", "family"]);
+        assert_eq!(
+            with_groups_scope(parse_scopes(None), &[]),
+            ["openid", "profile", "email"]
+        );
+        assert_eq!(
+            with_groups_scope(parse_scopes(None), &groups),
+            ["openid", "profile", "email", "groups"]
+        );
+        assert_eq!(
+            with_groups_scope(parse_scopes(Some("openid groups")), &groups),
+            ["openid", "groups"]
         );
     }
 }

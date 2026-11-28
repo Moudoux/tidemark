@@ -25,7 +25,7 @@ docker run --rm -v "$PWD/secrets:/out" --user "$(id -u):$(id -g)" \
 docker compose up -d
 ```
 
-Open the URL and create your passkey. The first visitor becomes the owner, and after that registration closes. To protect the window before you set it up, set `TIDEMARK_SETUP_TOKEN` (or `_FILE`).
+Open the URL and create your passkey. The first visitor becomes the owner, and after that registration closes (unless you turn on single sign-on auto-registration, below). To protect the window before you set it up, set `TIDEMARK_SETUP_TOKEN` (or `_FILE`).
 
 Passkeys need HTTPS (or `http://localhost`), so put Tidemark behind a TLS reverse proxy such as Caddy, Traefik or nginx.
 
@@ -55,6 +55,8 @@ Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`, `OIDC_CLIENT_SECRET`) 
 | `TIDEMARK_OIDC_SCOPES` | `openid profile email` | Space- or comma-separated scopes. `openid` is always included. |
 | `TIDEMARK_OIDC_PROVIDER_NAME` | `SSO` | Name on the buttons: "Sign in with *name*" |
 | `TIDEMARK_OIDC_CA_FILE` | — | PEM file with extra CA certificates to trust, *in addition to* the built-in roots, when talking to the issuer (for a private CA) |
+| `TIDEMARK_OIDC_AUTO_REGISTER` | `false` | `true`: a sign-in by an identity nobody has linked yet creates a new account for it, with its own empty diary. Never creates the first account. |
+| `TIDEMARK_OIDC_ALLOWED_GROUPS` | — | Comma-separated group names. If set, every single sign-on (sign-in, linking, setup, auto-registration) needs at least one of them in the ID token's `groups` claim, and the `groups` scope is requested. |
 | `TIDEMARK_STATIC_DIR` | `./static` (`/app/static` in Docker) | Built frontend |
 | `TZ` | UTC | Timezone the MCP tools use for "today" |
 
@@ -68,6 +70,15 @@ Tidemark works with any OpenID Connect provider. It uses the authorization code 
 3. Restart, sign in with a passkey, and in **Settings → Single sign-on** choose **Link single sign-on**. After that, "Sign in with *name*" works on the login page.
 
 An identity is matched by issuer and subject (`sub`), never by email, and it only signs in to the account it was linked to. Any other account at the provider gets "isn't linked" and no session. On a fresh install, first-run setup can create the owner through the provider instead.
+
+### Accounts for everyone the provider lets in
+
+By default only linked identities can sign in. Set `TIDEMARK_OIDC_AUTO_REGISTER=true` to let anyone the provider authenticates sign in: an identity nobody has linked gets a new account on the spot, with its own empty diary. Decide who that is at the provider (for Pocket ID, the client's allowed groups), or in Tidemark with `TIDEMARK_OIDC_ALLOWED_GROUPS`.
+
+- The username comes from `preferred_username`, then the email's local part, then `sub`, lowercased to `a-z 0-9 . _ -`. On a collision it gets a suffix (`bob-2`).
+- Matching stays by issuer and `sub`. A matching email or username never signs anyone in to an existing account; it just gets the next free username.
+- The first account still comes from first-run setup and its setup token. Auto-registration only starts once there is an owner.
+- Every account is an ordinary, separate diary. The owner has no extra powers in the app: no account can see or change another's entries, API keys, passkeys or sessions, and API keys and MCP only reach their own account. The only thing that defaults to the owner is `tidemark login-link` without a username.
 
 Once single sign-on works, you can set `TIDEMARK_PASSKEY_LOGIN=false` to show only the single sign-on button. Your passkeys stay stored, so setting it back to `true` brings them back.
 
@@ -125,7 +136,8 @@ Managing passkeys, single sign-on and keys, and exporting data, always require a
 ## Security model
 
 - **Login**: WebAuthn discoverable credentials, with user verification required, via [webauthn-rs](https://github.com/kanidm/webauthn-rs). Challenges never leave the server.
-- **Single sign-on**: OpenID Connect via [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs) over rustls. State, nonce and the PKCE verifier travel in a short-lived (10 minute) `HttpOnly`, `SameSite=Lax` cookie, sealed with the server key and scoped to the callback path. It's `Lax` so it survives the redirect back from the provider. Identities are keyed by (issuer, `sub`) and must be linked explicitly. How you sign in never affects encryption.
+- **Single sign-on**: OpenID Connect via [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs) over rustls. State, nonce and the PKCE verifier travel in a short-lived (10 minute) `HttpOnly`, `SameSite=Lax` cookie, sealed with the server key and scoped to the callback path. It's `Lax` so it survives the redirect back from the provider. Identities are keyed by (issuer, `sub`) and must be linked explicitly, unless auto-registration is on, in which case an unknown identity gets a *new* account and never an existing one. `TIDEMARK_OIDC_ALLOWED_GROUPS` can require group membership for every single sign-on. How you sign in never affects encryption.
+- **Accounts**: each account's entries, passkeys, API keys, sessions and SSO links are scoped to it in every query, and each entry is also encrypted with its user and date as associated data, so rows can't be moved between accounts.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie, stored server-side only as a SHA-256 hash. State-changing requests with a foreign `Origin` are rejected.
 - **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, scoped to read or read & write, and revocable.
 - **Encryption at rest**: each entry and each stored passkey is sealed with XChaCha20-Poly1305 under a master key that never touches the database. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. At startup Tidemark refuses to run with the wrong key.

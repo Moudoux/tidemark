@@ -305,6 +305,54 @@ impl Db {
         Ok(true)
     }
 
+    /// Auto-registration: create an ordinary account with a unique username
+    /// (`base`, `base-2`, …) and link the identity, in one transaction.
+    /// Returns `None` if there's no owner yet (first-run setup must come first).
+    pub async fn create_member_with_identity(
+        &self,
+        user_id: &str,
+        base_username: &str,
+        display_name: &str,
+        identity: &NewIdentity<'_>,
+    ) -> Result<Option<User>> {
+        let mut tx = self.pool.begin().await?;
+        let users: i64 = sqlx::query("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await?
+            .get(0);
+        if users == 0 {
+            return Ok(None);
+        }
+        let mut username = base_username.to_string();
+        let mut n = 1;
+        while sqlx::query("SELECT 1 FROM users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+        {
+            n += 1;
+            anyhow::ensure!(n < 10_000, "no free username for {base_username}");
+            username = format!("{base_username}-{n}");
+        }
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(user_id)
+        .bind(&username)
+        .bind(display_name)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        insert_identity(&mut *tx, user_id, identity).await?;
+        tx.commit().await?;
+        Ok(Some(User {
+            id: user_id.to_string(),
+            username,
+            display_name: display_name.to_string(),
+        }))
+    }
+
     // ---- single sign-on identities ----
 
     pub async fn find_oidc_identity(

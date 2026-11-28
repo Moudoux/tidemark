@@ -32,6 +32,10 @@ function message(code: string, provider: string): string {
       return `Your account already has a ${provider} sign-in linked. Unlink it first.`
     case 'closed':
       return 'Setup is already done. Sign in instead.'
+    case 'group':
+      return `Your ${provider} account isn't in a group that's allowed to use Tidemark.`
+    case 'not_set_up':
+      return "Tidemark isn't set up yet. The first account has to be created on this server's setup screen."
     default:
       return `We couldn't verify the sign-in with ${provider}. Please try again.`
   }

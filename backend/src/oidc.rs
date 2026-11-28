@@ -89,6 +89,32 @@ pub struct Verified {
     pub label: String,
     pub name: Option<String>,
     pub username: Option<String>,
+    pub email: Option<String>,
+    /// The `groups` claim (empty if absent).
+    pub groups: Vec<String>,
+}
+
+/// Read the `groups` claim from an ID token whose signature and claims were
+/// already verified. Accepts an array of names or a single string.
+fn groups_claim(compact_jwt: &str) -> Vec<String> {
+    let payload = compact_jwt
+        .split('.')
+        .nth(1)
+        .and_then(|p| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(p)
+                .ok()
+        })
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    match payload.as_ref().and_then(|p| p.get("groups")) {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(g)) => vec![g.clone()],
+        _ => vec![],
+    }
 }
 
 impl Provider {
@@ -125,6 +151,12 @@ impl Provider {
 
     pub fn issuer(&self) -> &str {
         &self.cfg.issuer
+    }
+
+    /// `TIDEMARK_OIDC_ALLOWED_GROUPS`, when set, gates every sign-in.
+    fn group_allowed(&self, groups: &[String]) -> bool {
+        self.cfg.allowed_groups.is_empty()
+            || groups.iter().any(|g| self.cfg.allowed_groups.contains(g))
     }
 
     async fn metadata(&self, refresh: bool) -> anyhow::Result<CoreProviderMetadata> {
@@ -253,6 +285,8 @@ impl Provider {
                 .unwrap_or_default(),
             name,
             username,
+            email,
+            groups: groups_claim(&id_token.to_string()),
         })
     }
 }
@@ -488,6 +522,11 @@ async fn finish(
         tracing::warn!(got = %id.issuer, "ID token from an unexpected issuer");
         return Err("failed");
     }
+    // Applies to sign-in, linking, setup and auto-registration alike.
+    if !provider.group_allowed(&id.groups) {
+        tracing::info!(issuer = %id.issuer, "single sign-on refused: not in an allowed group");
+        return Err("group");
+    }
 
     let existing = state
         .db
@@ -498,6 +537,9 @@ async fn finish(
     match flow.purpose {
         Purpose::Login => {
             let Some(row) = existing else {
+                if provider.cfg.auto_register {
+                    return auto_register(state, &id).await;
+                }
                 tracing::info!(issuer = %id.issuer, "sign-in with an unlinked identity refused");
                 return Err("not_linked");
             };
@@ -590,6 +632,90 @@ async fn finish(
     }
 }
 
+/// `TIDEMARK_OIDC_AUTO_REGISTER`: a new, ordinary account with an empty diary
+/// for an identity nobody has linked. Matching stays by (issuer, `sub`): the
+/// email or username never selects an existing account. The first account is
+/// never made this way; it stays with first-run setup and its setup token.
+async fn auto_register(state: &AppState, id: &Verified) -> Result<Done, &'static str> {
+    let base = username_base(id);
+    let display_name = id
+        .name
+        .as_deref()
+        .map(|n| truncate(n, 64))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| base.clone());
+    let identity_id = Uuid::new_v4().to_string();
+    let label = seal_label(state, &identity_id, &id.label)?;
+    let user = state
+        .db
+        .create_member_with_identity(
+            &Uuid::new_v4().to_string(),
+            &base,
+            &display_name,
+            &NewIdentity {
+                id: &identity_id,
+                issuer: &id.issuer,
+                subject: &id.subject,
+                label,
+            },
+        )
+        .await
+        .map_err(internal)?;
+    let Some(user) = user else {
+        tracing::info!("auto-registration refused: Tidemark isn't set up yet");
+        return Err("not_set_up");
+    };
+    tracing::info!(user = %user.id, username = %user.username, "created an account through single sign-on");
+    Ok(Done::Session(user.id))
+}
+
+/// `preferred_username`, else the email's local part, else `sub`; lowercased and
+/// reduced to `[a-z0-9._-]`, at most 48 characters (room for a `-N` suffix).
+fn username_base(id: &Verified) -> String {
+    let candidates = [
+        id.username.clone(),
+        id.email
+            .as_deref()
+            .and_then(|e| e.split('@').next())
+            .map(str::to_string),
+        Some(id.subject.clone()),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .map(|c| clean_username(&c))
+        .find(|c| !c.is_empty())
+        .unwrap_or_else(|| "user".into())
+}
+
+fn clean_username(s: &str) -> String {
+    let mapped: String = s
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut out = String::new();
+    for c in mapped.chars() {
+        if c == '-' && (out.is_empty() || out.ends_with('-')) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim_matches(|c| c == '-' || c == '.')
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .trim_end_matches(['-', '.'])
+        .to_string()
+}
+
 fn seal_label(state: &AppState, identity_id: &str, label: &str) -> Result<Vec<u8>, &'static str> {
     state
         .cipher
@@ -680,4 +806,60 @@ pub fn public_info(state: &AppState) -> Option<Value> {
         .oidc
         .as_deref()
         .map(|p| json!({ "provider_name": p.name() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verified(username: Option<&str>, email: Option<&str>, sub: &str) -> Verified {
+        Verified {
+            issuer: "https://idp".into(),
+            subject: sub.into(),
+            label: String::new(),
+            name: None,
+            username: username.map(str::to_string),
+            email: email.map(str::to_string),
+            groups: vec![],
+        }
+    }
+
+    #[test]
+    fn username_fallbacks_and_cleanup() {
+        assert_eq!(
+            username_base(&verified(Some("Alex Smith"), Some("x@y"), "s")),
+            "alex-smith"
+        );
+        assert_eq!(
+            username_base(&verified(None, Some("Jo.Doe+tag@example.com"), "s")),
+            "jo.doe-tag"
+        );
+        assert_eq!(
+            username_base(&verified(Some("  ***  "), None, "3f2a-UUID")),
+            "3f2a-uuid"
+        );
+        assert_eq!(
+            username_base(&verified(Some("ünïcode"), None, "!!!")),
+            "n-code"
+        );
+        assert_eq!(username_base(&verified(None, None, "@@@")), "user");
+        assert_eq!(clean_username(&"a".repeat(100)).len(), 48);
+    }
+
+    #[test]
+    fn groups_claim_parsing() {
+        let enc = |v: Value| {
+            format!(
+                "h.{}.s",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+            )
+        };
+        assert_eq!(
+            groups_claim(&enc(json!({ "groups": ["a", "b"] }))),
+            ["a", "b"]
+        );
+        assert_eq!(groups_claim(&enc(json!({ "groups": "a" }))), ["a"]);
+        assert!(groups_claim(&enc(json!({}))).is_empty());
+        assert!(groups_claim("garbage").is_empty());
+    }
 }

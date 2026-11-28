@@ -507,6 +507,7 @@ pub struct RegisterFinish {
 
 pub async fn register_finish(
     State(state): State<AppState>,
+    MaybeAuth(auth): MaybeAuth,
     jar: CookieJar,
     Json(body): Json<RegisterFinish>,
 ) -> AppResult<(CookieJar, Json<Value>)> {
@@ -520,6 +521,11 @@ pub async fn register_finish(
             "That request expired. Please try again.".into(),
         ));
     };
+
+    // Adding a passkey to an existing account: only that account's own session may finish it.
+    if !new_user && auth.as_ref().map(|a| (&a.user_id, &a.via)) != Some((&user.id, &Via::Session)) {
+        return Err(AppError::Unauthorized);
+    }
 
     let passkey = state
         .webauthn
@@ -702,6 +708,16 @@ pub async fn delete_passkey(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     auth.require_session()?;
+    // Ownership first: another account's passkey is simply "not found".
+    if !state
+        .db
+        .list_passkeys(&auth.user_id)
+        .await?
+        .iter()
+        .any(|p| p.id == id)
+    {
+        return Err(AppError::NotFound);
+    }
     let methods = sign_in_methods(&state, &auth.user_id).await?;
     // Removing a passkey only costs a sign-in method while passkey sign-in is on.
     let after = methods.total() - methods.passkeys.min(1);
