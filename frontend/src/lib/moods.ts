@@ -1,9 +1,9 @@
 export const MOODS = [
-  { value: 1, label: 'Rough', color: 'var(--mood-1)', hex: '#e8707e' },
-  { value: 2, label: 'Low', color: 'var(--mood-2)', hex: '#f0a066' },
-  { value: 3, label: 'Okay', color: 'var(--mood-3)', hex: '#e9c45a' },
-  { value: 4, label: 'Good', color: 'var(--mood-4)', hex: '#79c08a' },
-  { value: 5, label: 'Great', color: 'var(--mood-5)', hex: '#4fb6a8' },
+  { value: 1, label: 'Rough', color: 'var(--mood-1)', hex: '#d9766f' },
+  { value: 2, label: 'Low', color: 'var(--mood-2)', hex: '#e0a168' },
+  { value: 3, label: 'Okay', color: 'var(--mood-3)', hex: '#d9c068' },
+  { value: 4, label: 'Good', color: 'var(--mood-4)', hex: '#8dbb8a' },
+  { value: 5, label: 'Great', color: 'var(--mood-5)', hex: '#5ea89a' },
 ] as const
 
 export const moodInfo = (m: number) => MOODS[Math.min(5, Math.max(1, Math.round(m))) - 1]
@@ -14,29 +14,27 @@ export const EMOTIONS = {
 }
 
 export const ACTIVITIES = [
-  { name: 'work', emoji: '💼' },
-  { name: 'study', emoji: '📚' },
-  { name: 'exercise', emoji: '🏃' },
-  { name: 'walk', emoji: '🚶' },
-  { name: 'nature', emoji: '🌿' },
-  { name: 'friends', emoji: '👯' },
-  { name: 'family', emoji: '🏡' },
-  { name: 'partner', emoji: '💞' },
-  { name: 'cooking', emoji: '🍳' },
-  { name: 'reading', emoji: '📖' },
-  { name: 'gaming', emoji: '🎮' },
-  { name: 'music', emoji: '🎧' },
-  { name: 'creative', emoji: '🎨' },
-  { name: 'meditation', emoji: '🧘' },
-  { name: 'social media', emoji: '📱' },
-  { name: 'travel', emoji: '✈️' },
-  { name: 'chores', emoji: '🧺' },
-  { name: 'self-care', emoji: '🛁' },
-  { name: 'alcohol', emoji: '🍷' },
-  { name: 'sick', emoji: '🤒' },
+  'work',
+  'study',
+  'exercise',
+  'walk',
+  'nature',
+  'friends',
+  'family',
+  'partner',
+  'cooking',
+  'reading',
+  'gaming',
+  'music',
+  'creative',
+  'meditation',
+  'social media',
+  'travel',
+  'chores',
+  'self-care',
+  'alcohol',
+  'sick',
 ]
-
-export const activityEmoji = (name: string) => ACTIVITIES.find((a) => a.name === name)?.emoji ?? '✨'
 
 export const SCALES = {
   happiness: { label: 'Happiness', low: 'Not at all', high: 'Very happy', good: 'high' },

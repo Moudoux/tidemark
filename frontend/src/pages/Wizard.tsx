@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Check, Heart, Minus, Plus, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, Heart, Minus, Plus, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { ChipPicker, Slider, Spinner } from '../components/Controls'
@@ -7,7 +7,8 @@ import { ApiError, api, type EntryData, type Sentiment } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { relativeDay, today } from '../lib/dates'
 import { closingMessage, moodReactions, pick, scaleReaction, stepEncouragement } from '../lib/messages'
-import { ACTIVITIES, EMOTIONS, MOODS, SCALES, activityEmoji, cap } from '../lib/moods'
+import { ACTIVITIES, EMOTIONS, MOODS, SCALES, cap } from '../lib/moods'
+import { ActivityIcon, SentimentLabel } from '../components/ActivityIcon'
 
 const EMPTY: EntryData = { mood: 0, emotions: [], activities: [] }
 
@@ -18,38 +19,8 @@ function Reaction({ text }: { text: string | null }) {
   if (!text) return null
   return (
     <div className="reaction" key={text}>
-      <Heart size={18} />
+      <Heart size={16} />
       <span>{text}</span>
-    </div>
-  )
-}
-
-function Confetti() {
-  const pieces = useMemo(
-    () =>
-      Array.from({ length: 60 }, (_, i) => ({
-        left: Math.random() * 100,
-        delay: Math.random() * 0.6,
-        dur: 2.2 + Math.random() * 1.8,
-        color: MOODS[i % 5].hex,
-        rot: Math.random() * 360,
-      })),
-    [],
-  )
-  return (
-    <div className="confetti" aria-hidden>
-      {pieces.map((p, i) => (
-        <i
-          key={i}
-          style={{
-            left: `${p.left}%`,
-            background: p.color,
-            animationDuration: `${p.dur}s`,
-            animationDelay: `${p.delay}s`,
-            transform: `rotate(${p.rot}deg)`,
-          }}
-        />
-      ))}
     </div>
   )
 }
@@ -193,11 +164,10 @@ export default function Wizard() {
   if (done) {
     return (
       <div className="wizard">
-        {data.mood >= 3 && <Confetti />}
         <div className="wizard-body">
           <div className="wizard-step done-wrap">
             <div className="done-burst">
-              <Check size={56} strokeWidth={2.6} />
+              <Check size={26} strokeWidth={2.5} />
             </div>
             <h1 className="wizard-q">{done.title}</h1>
             <p className="wizard-hint" style={{ maxWidth: 520, margin: '0 auto' }}>
@@ -242,7 +212,7 @@ export default function Wizard() {
                 style={{ ['--c' as string]: m.hex }}
                 onClick={() => chooseMood(m.value)}
               >
-                <MoodFace mood={m.value} size={56} muted={data.mood > 0 && data.mood !== m.value} />
+                <MoodFace mood={m.value} size={48} muted={data.mood > 0 && data.mood !== m.value} />
                 {m.label}
               </button>
             ))}
@@ -297,12 +267,12 @@ export default function Wizard() {
             <p className="wizard-hint">{encouragement.activities}</p>
           </div>
           <ChipPicker
-            options={ACTIVITIES.map((a) => a.name)}
+            options={ACTIVITIES}
             selected={data.activities}
             onChange={(v) => set('activities', v)}
             render={(o) => (
               <>
-                <span>{activityEmoji(o)}</span> {cap(o)}
+                <ActivityIcon name={o} size={15} /> {cap(o)}
               </>
             )}
           />
@@ -361,7 +331,7 @@ export default function Wizard() {
               <div className="sentiment">
                 {(['positive', 'neutral', 'negative'] as Sentiment[]).map((s) => (
                   <button key={s} className={data.highlight_sentiment === s ? 'on' : ''} onClick={() => set('highlight_sentiment', s)}>
-                    {s === 'positive' ? '☀️ Good' : s === 'neutral' ? '⛅ Mixed' : '🌧️ Hard'}
+                    <SentimentLabel sentiment={s} />
                   </button>
                 ))}
               </div>
@@ -460,12 +430,10 @@ export default function Wizard() {
             )}
             <button className="btn btn-primary" onClick={next} disabled={!canNext || saving}>
               {isLast ? (
-                <>
-                  <Sparkles size={18} /> {saving ? 'Saving…' : 'Finish'}
-                </>
+                <>{saving ? 'Saving…' : 'Finish'}</>
               ) : (
                 <>
-                  Next <ArrowRight size={18} />
+                  Next <ArrowRight size={16} />
                 </>
               )}
             </button>

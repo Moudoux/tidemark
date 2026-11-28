@@ -1,37 +1,20 @@
-import { ArrowRight, Flame, PenLine, Sparkles } from 'lucide-react'
+import { ArrowRight, PenLine } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Spinner } from '../components/Controls'
 import { MoodFace } from '../components/MoodFace'
+import { ActivityIcon } from '../components/ActivityIcon'
 import { api, type Entry, type Summary } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { addDays, eachDay, fmt, fmtLong, greeting, relativeDay, startOfWeek, today } from '../lib/dates'
 import { affirmationOfTheDay } from '../lib/messages'
-import { MOODS, activityEmoji, cap, moodInfo } from '../lib/moods'
-
-function Waves() {
-  return (
-    <svg className="waves" viewBox="0 0 360 160" aria-hidden>
-      {[0, 1, 2].map((i) => (
-        <path
-          key={i}
-          d={`M0 ${70 + i * 28} C 60 ${40 + i * 28}, 120 ${100 + i * 28}, 180 ${70 + i * 28} S 300 ${40 + i * 28}, 360 ${70 + i * 28}`}
-          fill="none"
-          stroke={i === 1 ? 'var(--accent-2)' : 'var(--accent)'}
-          strokeWidth="3"
-          strokeLinecap="round"
-          opacity={0.5 - i * 0.12}
-        />
-      ))}
-    </svg>
-  )
-}
+import { MOODS, cap, moodInfo } from '../lib/moods'
 
 export function EntryRow({ e }: { e: Entry }) {
   const snippet = e.highlight || e.journal || e.gratitude
   return (
     <Link to={`/day/${e.date}`} className="entry-row">
-      <MoodFace mood={e.mood} size={42} />
+      <MoodFace mood={e.mood} size={36} />
       <div className="body">
         <div className="row" style={{ justifyContent: 'space-between' }}>
           <strong>{relativeDay(e.date)}</strong>
@@ -47,7 +30,7 @@ export function EntryRow({ e }: { e: Entry }) {
             ))}
             {e.activities.slice(0, 3).map((t) => (
               <span key={t} className="badge">
-                {activityEmoji(t)} {cap(t)}
+                <ActivityIcon name={t} size={12} /> {cap(t)}
               </span>
             ))}
           </div>
@@ -84,50 +67,44 @@ export default function Home() {
   const name = user?.display_name?.split(' ')[0]
 
   return (
-    <div className="stack rise" style={{ gap: 22 }}>
+    <div className="stack rise" style={{ gap: 20 }}>
       <section className="hero">
-        <Waves />
-        <div style={{ position: 'relative' }}>
-          <div className="eyebrow">{fmtLong(t)}</div>
-          <h1>
-            {greeting()}
-            {name ? `, ${name}` : ''}.
-          </h1>
-          {todays ? (
-            <div className="row wrap" style={{ marginTop: 18, gap: 16 }}>
-              <MoodFace mood={todays.mood} size={64} />
-              <div style={{ flex: 1, minWidth: 200 }}>
-                <p style={{ fontWeight: 700, fontSize: '1.1rem' }}>You checked in today — feeling {moodInfo(todays.mood).label.toLowerCase()}.</p>
-                <p className="muted">Want to add a thought or change anything?</p>
-              </div>
-              <button className="btn btn-soft" onClick={() => navigate(`/checkin?date=${t}`)}>
-                <PenLine size={17} /> Edit today
-              </button>
+        <div className="eyebrow">{fmtLong(t)}</div>
+        <h1>
+          {greeting()}
+          {name ? `, ${name}` : ''}
+        </h1>
+        {todays ? (
+          <div className="card today-card">
+            <MoodFace mood={todays.mood} size={44} />
+            <div style={{ flex: 1, minWidth: 180 }}>
+              <p style={{ fontWeight: 600 }}>Checked in · feeling {moodInfo(todays.mood).label.toLowerCase()}</p>
+              <p className="subtle">Add a thought or change anything.</p>
             </div>
-          ) : (
-            <>
-              <p className="muted" style={{ marginTop: 8, fontSize: '1.05rem' }}>
-                How are you feeling right now?
-              </p>
-              <div className="hero-faces">
-                {MOODS.map((m) => (
-                  <button key={m.value} className="hero-face" onClick={() => navigate(`/checkin?mood=${m.value}`)}>
-                    <MoodFace mood={m.value} size={44} />
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
+            <button className="btn btn-soft btn-sm" onClick={() => navigate(`/checkin?date=${t}`)}>
+              <PenLine size={15} /> Edit
+            </button>
+          </div>
+        ) : (
+          <>
+            <p className="muted" style={{ marginTop: 6 }}>
+              How are you feeling right now?
+            </p>
+            <div className="hero-faces">
+              {MOODS.map((m) => (
+                <button key={m.value} className="hero-face" onClick={() => navigate(`/checkin?mood=${m.value}`)}>
+                  <MoodFace mood={m.value} size={40} />
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
       </section>
 
       <div className="grid grid-3">
         <div className="card stat">
-          <div className="row" style={{ gap: 8 }}>
-            <Flame size={18} color="var(--mood-2)" />
-            <span className="label">Current streak</span>
-          </div>
+          <span className="label">Current streak</span>
           <span className="value">
             {summary?.current_streak ?? 0} <span className="subtle">day{summary?.current_streak === 1 ? '' : 's'}</span>
           </span>
@@ -137,7 +114,7 @@ export default function Home() {
           <span className="label">30-day average mood</span>
           {summary?.averages.mood != null ? (
             <div className="row">
-              <MoodFace mood={summary.averages.mood} size={36} />
+              <MoodFace mood={summary.averages.mood} size={28} />
               <span className="value">{summary.averages.mood.toFixed(1)}</span>
               <span className="subtle">/ 5</span>
             </div>
@@ -147,10 +124,7 @@ export default function Home() {
           <span className="subtle">{summary ? `${summary.entries_logged} check-ins this month` : ''}</span>
         </div>
         <div className="card stat">
-          <div className="row" style={{ gap: 8 }}>
-            <Sparkles size={18} color="var(--accent)" />
-            <span className="label">A thought for today</span>
-          </div>
+          <span className="label">A thought for today</span>
           <span className="affirmation">{affirmationOfTheDay(t)}</span>
         </div>
       </div>
@@ -177,7 +151,7 @@ export default function Home() {
               >
                 <span>{fmt(d, { weekday: 'short' })}</span>
                 <span className="num">{fmt(d, { day: 'numeric' })}</span>
-                {e ? <MoodFace mood={e.mood} size={34} /> : <span className="slot">{future ? '' : '+'}</span>}
+                {e ? <MoodFace mood={e.mood} size={30} /> : <span className="slot">{future ? '' : '+'}</span>}
               </button>
             )
           })}
@@ -193,7 +167,7 @@ export default function Home() {
         </div>
         {recent.length === 0 ? (
           <div className="empty">
-            <p style={{ fontWeight: 700, color: 'var(--text)' }}>Your story starts here.</p>
+            <p style={{ fontWeight: 600, color: 'var(--text)' }}>Your story starts here.</p>
             <p>Your first check-in takes less than a minute.</p>
             <button className="btn btn-primary" style={{ marginTop: 16 }} onClick={() => navigate('/checkin')}>
               Start my first check-in

@@ -21,17 +21,17 @@ export function Layout() {
         </div>
         {NAV.map(({ to, label, icon: Icon, end }) => (
           <NavLink key={to} to={to} end={end} className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}>
-            <Icon size={19} />
+            <Icon size={17} />
             {label}
           </NavLink>
         ))}
-        <div style={{ height: 14 }} />
+        <div style={{ height: 12 }} />
         <button className="btn btn-primary" onClick={() => navigate('/checkin')}>
-          <Plus size={18} /> New check-in
+          <Plus size={16} /> New check-in
         </button>
         <div className="spacer" />
         <button className="nav-link btn-ghost" style={{ border: 0, background: 'none', cursor: 'pointer' }} onClick={toggle}>
-          {theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}
+          {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
           {theme === 'dark' ? 'Light mode' : 'Dark mode'}
         </button>
       </aside>
@@ -43,16 +43,16 @@ export function Layout() {
       <nav className="tabbar" aria-label="Main">
         {NAV.slice(0, 2).map(({ to, label, icon: Icon, end }) => (
           <NavLink key={to} to={to} end={end} className={({ isActive }) => `tab ${isActive ? 'active' : ''}`}>
-            <Icon size={22} />
+            <Icon size={20} />
             {label}
           </NavLink>
         ))}
         <button className="tab-add" style={{ border: 0 }} onClick={() => navigate('/checkin')} aria-label="New check-in">
-          <Plus size={26} />
+          <Plus size={22} />
         </button>
         {NAV.slice(2).map(({ to, label, icon: Icon }) => (
           <NavLink key={to} to={to} className={({ isActive }) => `tab ${isActive ? 'active' : ''}`}>
-            <Icon size={22} />
+            <Icon size={20} />
             {label}
           </NavLink>
         ))}

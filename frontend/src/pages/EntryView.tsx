@@ -5,7 +5,8 @@ import { Modal, Spinner } from '../components/Controls'
 import { MoodFace } from '../components/MoodFace'
 import { ApiError, api, type Entry } from '../lib/api'
 import { addDays, fmtLong, today } from '../lib/dates'
-import { SCALES, activityEmoji, cap, moodInfo } from '../lib/moods'
+import { SCALES, cap, moodInfo } from '../lib/moods'
+import { ActivityIcon, SentimentLabel } from '../components/ActivityIcon'
 
 export default function EntryView() {
   const { date = today() } = useParams()
@@ -123,7 +124,7 @@ export default function EntryView() {
             <div className="chips">
               {entry.activities.map((t) => (
                 <span key={t} className="chip static">
-                  {activityEmoji(t)} {cap(t)}
+                  <ActivityIcon name={t} /> {cap(t)}
                 </span>
               ))}
             </div>
@@ -136,7 +137,7 @@ export default function EntryView() {
               What happened{' '}
               {entry.highlight_sentiment && (
                 <span className="badge" style={{ marginLeft: 6 }}>
-                  {entry.highlight_sentiment === 'positive' ? '☀️ Good' : entry.highlight_sentiment === 'negative' ? '🌧️ Hard' : '⛅ Mixed'}
+                  <SentimentLabel sentiment={entry.highlight_sentiment} size={12} />
                 </span>
               )}
             </h3>

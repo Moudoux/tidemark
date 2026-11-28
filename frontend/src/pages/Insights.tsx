@@ -6,7 +6,8 @@ import { Segmented, Spinner } from '../components/Controls'
 import { MoodFace } from '../components/MoodFace'
 import { api, type Entry, type Summary, type TagStat } from '../lib/api'
 import { addDays, addMonths, eachDay, endOfMonth, fmt, fmtShort, fromISO, startOfMonth, startOfWeek, today } from '../lib/dates'
-import { EMOTIONS, MOODS, activityEmoji, cap, moodInfo } from '../lib/moods'
+import { EMOTIONS, MOODS, cap, moodInfo } from '../lib/moods'
+import { ActivityIcon } from '../components/ActivityIcon'
 import { MonthPixels } from './Journal'
 
 type Range = 'week' | 'month' | 'quarter' | 'year'
@@ -116,16 +117,16 @@ function MoodDot(props: { cx?: number; cy?: number; payload?: Point }) {
   return <circle cx={cx} cy={cy} r={5} fill={moodInfo(payload.mood).hex} stroke="var(--surface)" strokeWidth={2} />
 }
 
-function TagBars({ tags, emoji }: { tags: TagStat[]; emoji?: boolean }) {
+function TagBars({ tags, icons }: { tags: TagStat[]; icons?: boolean }) {
   const max = Math.max(1, ...tags.map((t) => t.count))
   if (!tags.length) return <p className="subtle">Nothing tagged in this period yet.</p>
   return (
     <div>
       {tags.slice(0, 8).map((t) => (
         <div className="bar-row" key={t.name} title={`${t.count} day(s), average mood ${t.avg_mood.toFixed(1)}`}>
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {emoji && `${activityEmoji(t.name)} `}
-            {cap(t.name)}
+          <span className="row" style={{ gap: 8, minWidth: 0, color: 'var(--text)' }}>
+            {icons && <ActivityIcon name={t.name} size={15} />}
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cap(t.name)}</span>
           </span>
           <div className="bar-track">
             <div style={{ width: `${(t.count / max) * 100}%` }} />
@@ -488,7 +489,7 @@ export default function Insights() {
             <h2>Activities</h2>
             <span className="subtle">▲▼ mood vs. other days</span>
           </div>
-          <TagBars tags={summary.activities} emoji />
+          <TagBars tags={summary.activities} icons />
         </div>
 
         <div className="card">

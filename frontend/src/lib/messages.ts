@@ -26,7 +26,7 @@ export const moodReactions: Record<number, readonly string[]> = {
     "Nice — let's bottle some of this up for later.",
   ],
   5: [
-    "Yes! Days like this are what we write down for the rainy ones. ✨",
+    "Yes! Days like this are what we write down for the rainy ones.",
     "Wonderful. Let's remember exactly what made today shine.",
     "A great day! You deserve every bit of it.",
   ],
