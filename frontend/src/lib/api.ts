@@ -1,0 +1,154 @@
+export type Sentiment = 'positive' | 'neutral' | 'negative'
+
+export interface EntryData {
+  mood: number
+  happiness?: number | null
+  stress?: number | null
+  energy?: number | null
+  anxiety?: number | null
+  sleep_hours?: number | null
+  sleep_quality?: number | null
+  emotions: string[]
+  activities: string[]
+  highlight?: string | null
+  highlight_sentiment?: Sentiment | null
+  gratitude?: string | null
+  journal?: string | null
+}
+
+export interface Entry extends EntryData {
+  date: string
+  created_at: number
+  updated_at: number
+}
+
+export interface User {
+  id: string
+  username: string
+  display_name: string
+}
+
+export interface AuthStatus {
+  setup_required: boolean
+  setup_token_required: boolean
+  authenticated: boolean
+  user: User | null
+}
+
+export interface TagStat {
+  name: string
+  count: number
+  avg_mood: number
+  mood_delta: number | null
+}
+
+export interface Summary {
+  from: string
+  to: string
+  days_in_range: number
+  entries_logged: number
+  averages: {
+    mood: number | null
+    happiness: number | null
+    stress: number | null
+    energy: number | null
+    anxiety: number | null
+    sleep_hours: number | null
+    sleep_quality: number | null
+  }
+  mood_trend: number | null
+  mood_distribution: number[]
+  best_days: { date: string; mood: number }[]
+  toughest_days: { date: string; mood: number }[]
+  emotions: TagStat[]
+  activities: TagStat[]
+  by_weekday: { weekday: string; avg_mood: number | null; count: number }[]
+  highlights: { date: string; text: string; sentiment: Sentiment | null }[]
+  gratitude: { date: string; text: string }[]
+  current_streak: number
+  longest_streak: number
+  total_entries: number
+}
+
+export interface Passkey {
+  id: string
+  name: string
+  created_at: number
+  last_used_at: number | null
+}
+
+export interface ApiKey {
+  id: string
+  name: string
+  prefix: string
+  scope: 'read' | 'readwrite'
+  created_at: number
+  last_used_at: number | null
+}
+
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method,
+    credentials: 'same-origin',
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`
+    try {
+      const j = await res.json()
+      if (j?.error) msg = j.error
+    } catch {
+      /* not JSON */
+    }
+    if (res.status === 401) window.dispatchEvent(new Event('tidemark:unauthorized'))
+    throw new ApiError(res.status, msg)
+  }
+  return res.json() as Promise<T>
+}
+
+const q = (params: Record<string, string | undefined>) => {
+  const s = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v) s.set(k, v)
+  const str = s.toString()
+  return str ? `?${str}` : ''
+}
+
+export const api = {
+  status: () => request<AuthStatus>('GET', '/auth/status'),
+  logout: () => request('POST', '/auth/logout'),
+  registerStart: (body: { username?: string; display_name?: string; setup_token?: string }) =>
+    request<{ challenge_id: string; options: { publicKey: unknown } }>('POST', '/auth/register/start', body),
+  registerFinish: (body: { challenge_id: string; credential: unknown; name?: string }) =>
+    request<{ ok: boolean; user: User }>('POST', '/auth/register/finish', body),
+  loginStart: () => request<{ challenge_id: string; options: { publicKey: unknown } }>('POST', '/auth/login/start'),
+  loginFinish: (body: { challenge_id: string; credential: unknown }) =>
+    request<{ ok: boolean; user: User }>('POST', '/auth/login/finish', body),
+  updateProfile: (display_name: string) => request<User>('PUT', '/profile', { display_name }),
+
+  entries: (from: string, to: string) => request<Entry[]>('GET', `/entries${q({ from, to })}`),
+  entry: (date: string) => request<Entry>('GET', `/entries/${date}`),
+  saveEntry: (date: string, data: EntryData) => request<Entry>('PUT', `/entries/${date}`, data),
+  deleteEntry: (date: string) => request('DELETE', `/entries/${date}`),
+  days: () => request<string[]>('GET', '/days'),
+  summary: (from: string, to: string, today: string) =>
+    request<Summary>('GET', `/summary${q({ from, to, today })}`),
+  exportUrl: '/api/export',
+
+  passkeys: () => request<Passkey[]>('GET', '/passkeys'),
+  renamePasskey: (id: string, name: string) => request('PATCH', `/passkeys/${encodeURIComponent(id)}`, { name }),
+  deletePasskey: (id: string) => request('DELETE', `/passkeys/${encodeURIComponent(id)}`),
+
+  apiKeys: () => request<ApiKey[]>('GET', '/keys'),
+  createApiKey: (name: string, scope: 'read' | 'readwrite') =>
+    request<ApiKey & { key: string }>('POST', '/keys', { name, scope }),
+  deleteApiKey: (id: string) => request('DELETE', `/keys/${id}`),
+}

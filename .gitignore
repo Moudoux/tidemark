@@ -1,0 +1,17 @@
+# build output
+backend/target/
+frontend/node_modules/
+frontend/dist/
+
+# local data & secrets — never commit these
+data/
+secrets/
+*.db
+*.db-*
+*.key
+.env
+.env.*
+!.env.example
+
+# pnpm package cache
+.pnpm-store/

@@ -1,0 +1,312 @@
+import { Bot, Check, Copy, Download, KeyRound, LogOut, Pencil, Plus, ShieldCheck, Trash2, User as UserIcon } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Modal, Segmented } from '../components/Controls'
+import { api, type ApiKey, type Passkey } from '../lib/api'
+import { useAuth } from '../lib/auth'
+import { registerPasskey } from '../lib/webauthn'
+
+const when = (t: number | null) =>
+  t ? new Date(t * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : 'never'
+
+function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+  const [done, setDone] = useState(false)
+  return (
+    <button
+      className="btn btn-soft btn-sm"
+      onClick={async () => {
+        await navigator.clipboard.writeText(text)
+        setDone(true)
+        setTimeout(() => setDone(false), 1500)
+      }}
+    >
+      {done ? <Check size={15} /> : <Copy size={15} />} {done ? 'Copied' : label}
+    </button>
+  )
+}
+
+function McpSnippets({ apiKey }: { apiKey: string }) {
+  const url = `${window.location.origin}/mcp`
+  const [client, setClient] = useState<'code' | 'desktop' | 'http'>('code')
+  const snippets = {
+    code: `claude mcp add --transport http tidemark ${url} \\\n  --header "Authorization: Bearer ${apiKey}"`,
+    desktop: JSON.stringify(
+      {
+        mcpServers: {
+          tidemark: {
+            command: 'npx',
+            args: ['-y', 'mcp-remote', url, '--header', 'Authorization:${AUTH_HEADER}'],
+            env: { AUTH_HEADER: `Bearer ${apiKey}` },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    http: `POST ${url}\nAuthorization: Bearer ${apiKey}\nContent-Type: application/json\n\n{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+  }
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <Segmented
+        value={client}
+        onChange={setClient}
+        options={[
+          { value: 'code', label: 'Claude Code' },
+          { value: 'desktop', label: 'Claude Desktop' },
+          { value: 'http', label: 'Raw HTTP' },
+        ]}
+      />
+      <div className="code">{snippets[client]}</div>
+      <div className="row">
+        <CopyButton text={snippets[client]} label="Copy snippet" />
+      </div>
+    </div>
+  )
+}
+
+export default function Settings() {
+  const { user, setUser, refresh } = useAuth()
+  const [passkeys, setPasskeys] = useState<Passkey[]>([])
+  const [keys, setKeys] = useState<ApiKey[]>([])
+  const [name, setName] = useState(user?.display_name ?? '')
+  const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const [newKey, setNewKey] = useState<(ApiKey & { key: string }) | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [keyName, setKeyName] = useState('Claude')
+  const [keyScope, setKeyScope] = useState<'read' | 'readwrite'>('read')
+  const [renaming, setRenaming] = useState<Passkey | null>(null)
+
+  const load = () => {
+    api.passkeys().then(setPasskeys).catch(() => null)
+    api.apiKeys().then(setKeys).catch(() => null)
+  }
+  useEffect(load, [])
+
+  const flash = (kind: 'ok' | 'err', text: string) => {
+    setMsg({ kind, text })
+    setTimeout(() => setMsg(null), 4000)
+  }
+
+  const attempt = async (fn: () => Promise<unknown>, ok?: string) => {
+    try {
+      await fn()
+      if (ok) flash('ok', ok)
+      load()
+    } catch (e) {
+      flash('err', e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  return (
+    <div className="stack rise" style={{ gap: 20 }}>
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">Settings</div>
+          <h1>Your space</h1>
+        </div>
+      </div>
+
+      {msg && <div className={`alert ${msg.kind === 'ok' ? 'info' : ''}`}>{msg.text}</div>}
+
+      <section className="card stack">
+        <h2 className="row" style={{ gap: 10 }}>
+          <UserIcon size={20} /> Profile
+        </h2>
+        <form
+          className="row wrap"
+          onSubmit={(e) => {
+            e.preventDefault()
+            attempt(async () => setUser(await api.updateProfile(name)), 'Saved.')
+          }}
+        >
+          <input className="input" style={{ flex: 1, minWidth: 200 }} value={name} onChange={(e) => setName(e.target.value)} maxLength={64} aria-label="Display name" />
+          <button className="btn btn-primary" disabled={!name.trim() || name === user?.display_name}>
+            Save
+          </button>
+        </form>
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <h2 className="row" style={{ gap: 10 }}>
+            <KeyRound size={20} /> Passkeys
+          </h2>
+          <button className="btn btn-soft btn-sm" onClick={() => attempt(() => registerPasskey({}), 'Passkey added. You can now sign in with it.')}>
+            <Plus size={15} /> Add passkey
+          </button>
+        </div>
+        <p className="subtle" style={{ marginBottom: 6 }}>
+          Add a passkey on each device (or a security key) so you're never locked out.
+        </p>
+        {passkeys.map((p) => (
+          <div className="list-item" key={p.id}>
+            <div className="grow">
+              <strong>{p.name}</strong>
+              <div className="subtle">
+                Added {when(p.created_at)} · last used {when(p.last_used_at)}
+              </div>
+            </div>
+            <button className="icon-btn" onClick={() => setRenaming(p)} aria-label={`Rename ${p.name}`}>
+              <Pencil size={16} />
+            </button>
+            <button
+              className="icon-btn"
+              disabled={passkeys.length <= 1}
+              title={passkeys.length <= 1 ? "You can't remove your only passkey" : 'Remove'}
+              onClick={() => confirm(`Remove passkey "${p.name}"?`) && attempt(() => api.deletePasskey(p.id), 'Passkey removed.')}
+              aria-label={`Remove ${p.name}`}
+            >
+              <Trash2 size={16} />
+            </button>
+          </div>
+        ))}
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <h2 className="row" style={{ gap: 10 }}>
+            <Bot size={20} /> AI companions (MCP & API)
+          </h2>
+          <button className="btn btn-soft btn-sm" onClick={() => setCreating(true)}>
+            <Plus size={15} /> New key
+          </button>
+        </div>
+        <p className="subtle" style={{ marginBottom: 10 }}>
+          Let an assistant like Claude read your diary to spot patterns and cheer you on. Connect it to the MCP endpoint at{' '}
+          <code>{window.location.origin}/mcp</code> with an API key. Read-only keys can't change anything; read & write keys can log entries
+          when you ask. The same keys work for the REST API under <code>/api/entries</code> and <code>/api/summary</code>.
+        </p>
+        {keys.length === 0 ? (
+          <p className="subtle">No keys yet.</p>
+        ) : (
+          keys.map((k) => (
+            <div className="list-item" key={k.id}>
+              <div className="grow">
+                <div className="row" style={{ gap: 8 }}>
+                  <strong>{k.name}</strong>
+                  <span className="badge">{k.scope === 'read' ? 'Read only' : 'Read & write'}</span>
+                </div>
+                <div className="subtle">
+                  <code>{k.prefix}…</code> · created {when(k.created_at)} · last used {when(k.last_used_at)}
+                </div>
+              </div>
+              <button
+                className="icon-btn"
+                onClick={() => confirm(`Revoke key "${k.name}"? Anything using it will stop working.`) && attempt(() => api.deleteApiKey(k.id), 'Key revoked.')}
+                aria-label={`Revoke ${k.name}`}
+              >
+                <Trash2 size={16} />
+              </button>
+            </div>
+          ))
+        )}
+      </section>
+
+      <section className="card stack">
+        <h2 className="row" style={{ gap: 10 }}>
+          <ShieldCheck size={20} /> Privacy & data
+        </h2>
+        <p className="subtle">
+          Every entry is encrypted with XChaCha20-Poly1305 before it reaches the database, using a key that lives outside the database. Sign-in
+          is passkey-only — there's no password to leak.
+        </p>
+        <div className="row wrap">
+          <a className="btn btn-soft" href={api.exportUrl} download="tidemark-export.json">
+            <Download size={17} /> Export my diary (JSON)
+          </a>
+          <button
+            className="btn btn-ghost"
+            onClick={async () => {
+              await api.logout()
+              await refresh()
+            }}
+          >
+            <LogOut size={17} /> Sign out
+          </button>
+        </div>
+      </section>
+
+      {creating && (
+        <Modal onClose={() => setCreating(false)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault()
+              attempt(async () => {
+                setNewKey(await api.createApiKey(keyName, keyScope))
+                setCreating(false)
+              })
+            }}
+          >
+            <h2>New API key</h2>
+            <label className="field">
+              Name
+              <input className="input" value={keyName} onChange={(e) => setKeyName(e.target.value)} maxLength={64} autoFocus />
+            </label>
+            <div className="field">
+              <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Access</span>
+              <Segmented
+                value={keyScope}
+                onChange={setKeyScope}
+                options={[
+                  { value: 'read', label: 'Read only' },
+                  { value: 'readwrite', label: 'Read & write' },
+                ]}
+              />
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-ghost" onClick={() => setCreating(false)}>
+                Cancel
+              </button>
+              <button className="btn btn-primary" disabled={!keyName.trim()}>
+                Create key
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {newKey && (
+        <Modal onClose={() => setNewKey(null)}>
+          <div className="stack">
+            <h2>Your new key</h2>
+            <div className="alert info">Copy it now. For your safety it's only shown once and stored as a hash.</div>
+            <div className="secret-box">
+              <div className="code">{newKey.key}</div>
+              <CopyButton text={newKey.key} />
+            </div>
+            <h3>Connect an assistant</h3>
+            <McpSnippets apiKey={newKey.key} />
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn btn-primary" onClick={() => setNewKey(null)}>
+                Done
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {renaming && (
+        <Modal onClose={() => setRenaming(null)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const n = new FormData(e.currentTarget).get('name') as string
+              attempt(() => api.renamePasskey(renaming.id, n), 'Renamed.')
+              setRenaming(null)
+            }}
+          >
+            <h2>Rename passkey</h2>
+            <input className="input" name="name" defaultValue={renaming.name} maxLength={64} autoFocus />
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn btn-ghost" onClick={() => setRenaming(null)}>
+                Cancel
+              </button>
+              <button className="btn btn-primary">Save</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </div>
+  )
+}
