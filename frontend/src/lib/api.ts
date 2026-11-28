@@ -31,9 +31,25 @@ export interface User {
 export interface AuthStatus {
   setup_required: boolean
   setup_token_required: boolean
+  /** Whether passkeys may be used to sign in (they can always be added while signed in). */
+  passkey_login: boolean
+  /** Set when single sign-on (OpenID Connect) is configured. */
+  sso: { provider_name: string } | null
   authenticated: boolean
   user: User | null
 }
+
+export interface SsoIdentity {
+  id: string
+  issuer: string
+  label: string
+  /** Belongs to the provider configured now (others can't sign in). */
+  active: boolean
+  created_at: number
+  last_used_at: number | null
+}
+
+export type SsoMode = 'login' | 'link' | 'setup'
 
 export interface TagStat {
   name: string
@@ -132,6 +148,11 @@ export const api = {
   loginStart: () => request<{ challenge_id: string; options: { publicKey: unknown } }>('POST', '/auth/login/start'),
   loginFinish: (body: { challenge_id: string; credential: unknown }) =>
     request<{ ok: boolean; user: User }>('POST', '/auth/login/finish', body),
+  ssoStart: (body: { mode: SsoMode; setup_token?: string; username?: string; display_name?: string }) =>
+    request<{ url: string }>('POST', '/auth/oidc/start', body),
+  ssoIdentities: () => request<SsoIdentity[]>('GET', '/auth/oidc/identities'),
+  unlinkSso: (id: string) => request('DELETE', `/auth/oidc/identities/${encodeURIComponent(id)}`),
+  redeemLoginLink: (token: string) => request<{ ok: boolean; user: User }>('POST', '/auth/login-link', { token }),
   updateProfile: (display_name: string) => request<User>('PUT', '/profile', { display_name }),
 
   entries: (from: string, to: string) => request<Entry[]>('GET', `/entries${q({ from, to })}`),

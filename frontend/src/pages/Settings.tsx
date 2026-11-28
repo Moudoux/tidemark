@@ -1,8 +1,9 @@
-import { Bot, Check, Copy, Download, KeyRound, LogOut, Pencil, Plus, ShieldCheck, Trash2, User as UserIcon } from 'lucide-react'
+import { Bot, Check, Copy, Download, KeyRound, Link2, LogIn, LogOut, Pencil, Plus, ShieldCheck, Trash2, User as UserIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Modal, Segmented } from '../components/Controls'
-import { api, type ApiKey, type Passkey } from '../lib/api'
+import { api, type ApiKey, type Passkey, type SsoIdentity } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import { startSso, takeSsoNotice } from '../lib/sso'
 import { registerPasskey } from '../lib/webauthn'
 
 const when = (t: number | null) =>
@@ -64,11 +65,14 @@ function McpSnippets({ apiKey }: { apiKey: string }) {
 }
 
 export default function Settings() {
-  const { user, setUser, refresh } = useAuth()
+  const { user, setUser, refresh, status } = useAuth()
+  const sso = status?.sso ?? null
   const [passkeys, setPasskeys] = useState<Passkey[]>([])
+  const [identities, setIdentities] = useState<SsoIdentity[]>([])
   const [keys, setKeys] = useState<ApiKey[]>([])
   const [name, setName] = useState(user?.display_name ?? '')
-  const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  // A notice from the single sign-on redirect stays until the next message replaces it.
+  const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(() => (sso ? takeSsoNotice(sso.provider_name) : null))
   const [newKey, setNewKey] = useState<(ApiKey & { key: string }) | null>(null)
   const [creating, setCreating] = useState(false)
   const [keyName, setKeyName] = useState('Claude')
@@ -78,6 +82,7 @@ export default function Settings() {
   const load = () => {
     api.passkeys().then(setPasskeys).catch(() => null)
     api.apiKeys().then(setKeys).catch(() => null)
+    api.ssoIdentities().then(setIdentities).catch(() => null)
   }
   useEffect(load, [])
 
@@ -85,6 +90,10 @@ export default function Settings() {
     setMsg({ kind, text })
     setTimeout(() => setMsg(null), 4000)
   }
+
+
+  const linked = identities.some((i) => i.active)
+  const canRemovePasskey = linked || ((status?.passkey_login ?? true) && passkeys.length > 1)
 
   const attempt = async (fn: () => Promise<unknown>, ok?: string) => {
     try {
@@ -150,8 +159,8 @@ export default function Settings() {
             </button>
             <button
               className="icon-btn"
-              disabled={passkeys.length <= 1}
-              title={passkeys.length <= 1 ? "You can't remove your only passkey" : 'Remove'}
+              disabled={!canRemovePasskey}
+              title={canRemovePasskey ? 'Remove' : "You can't remove your only way to sign in"}
               onClick={() => confirm(`Remove passkey "${p.name}"?`) && attempt(() => api.deletePasskey(p.id), 'Passkey removed.')}
               aria-label={`Remove ${p.name}`}
             >
@@ -160,6 +169,50 @@ export default function Settings() {
           </div>
         ))}
       </section>
+
+      {(sso || identities.length > 0) && (
+        <section className="card">
+          <div className="card-head">
+            <h2 className="row" style={{ gap: 10 }}>
+              <LogIn size={20} /> Single sign-on
+            </h2>
+            {sso && !linked && (
+              <button className="btn btn-soft btn-sm" onClick={() => attempt(() => startSso({ mode: 'link' }))}>
+                <Link2 size={15} /> Link single sign-on
+              </button>
+            )}
+          </div>
+          <p className="subtle" style={{ marginBottom: 6 }}>
+            {sso
+              ? `Sign in with your ${sso.provider_name} account. Only an account linked here can sign in; your diary stays encrypted with the same server key either way.`
+              : 'Single sign-on is turned off on this server, so these links do nothing right now.'}
+          </p>
+          {identities.length === 0 ? (
+            <p className="subtle">Not linked yet.</p>
+          ) : (
+            identities.map((i) => (
+              <div className="list-item" key={i.id}>
+                <div className="grow">
+                  <div className="row" style={{ gap: 8 }}>
+                    <strong>{i.label || 'Linked account'}</strong>
+                    {!i.active && <span className="badge">Other provider</span>}
+                  </div>
+                  <div className="subtle">
+                    {new URL(i.issuer).host} · linked {when(i.created_at)} · last used {when(i.last_used_at)}
+                  </div>
+                </div>
+                <button
+                  className="icon-btn"
+                  onClick={() => confirm('Unlink this single sign-on account?') && attempt(() => api.unlinkSso(i.id), 'Unlinked.')}
+                  aria-label="Unlink"
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
+            ))
+          )}
+        </section>
+      )}
 
       <section className="card">
         <div className="card-head">
@@ -206,8 +259,8 @@ export default function Settings() {
           <ShieldCheck size={20} /> Privacy & data
         </h2>
         <p className="subtle">
-          Every entry is encrypted with XChaCha20-Poly1305 before it reaches the database, using a key that lives outside the database. Sign-in
-          is passkey-only — there's no password to leak.
+          Every entry is encrypted with XChaCha20-Poly1305 before it reaches the database, using a key that lives outside the database, whichever
+          way you sign in. There's no password to leak.
         </p>
         <div className="row wrap">
           <a className="btn btn-soft" href={api.exportUrl} download="tidemark-export.json">

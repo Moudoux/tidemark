@@ -4,7 +4,7 @@ A private, gentle mood diary. Check in each day through a short wizard that chee
 
 - **Daily check-in wizard**: overall mood, then optional happiness, stress, energy, anxiety, sleep, feelings, activities, "did anything happen?", gratitude and a free-form journal. Each step responds to what you share with an encouraging message.
 - **Insights**: mood over time, how you felt on each scale, a calendar ("year in pixels"), mood mix, which activities and feelings line up with better or harder days, weekday patterns, streaks and moments worth remembering. Views cover a week, a month, 90 days or a year.
-- **Passkey-only login**: no passwords. Add one passkey per device, or a hardware security key.
+- **Passkeys or single sign-on**: no passwords. Add one passkey per device, or a hardware security key, and optionally sign in through any OpenID Connect provider (Pocket ID, Authelia, Keycloak, …).
 - **Encrypted at rest**: every entry is sealed with XChaCha20-Poly1305 before it reaches the database.
 - **AI-ready**: an MCP server and REST API with scoped API keys let an assistant like Claude analyse your entries and support you.
 - **SQLite by default, Postgres optional**: one small static binary, and a multi-arch (amd64/arm64) Docker image.
@@ -29,11 +29,13 @@ Open the URL and create your passkey. The first visitor becomes the owner, and a
 
 Passkeys need HTTPS (or `http://localhost`), so put Tidemark behind a TLS reverse proxy such as Caddy, Traefik or nginx.
 
+If single sign-on is configured (see below), the first visitor can create the owner through the provider instead of a passkey, behind the same setup token.
+
 > **Rootless Docker / Podman:** UID 0 in the container *is* your host user, so set `user: "0:0"` in `compose.yaml` instead of your UID.
 
 ## Configuration
 
-Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`) also accept a `_FILE` variant for Docker secrets.
+Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`, `OIDC_CLIENT_SECRET`) also accept a `_FILE` variant for Docker secrets.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -46,8 +48,38 @@ Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`) also accept a `_FILE` 
 | `TIDEMARK_SETUP_TOKEN` / `_FILE` | — | Required to create the first account, if set |
 | `TIDEMARK_SESSION_DAYS` | `30` | Login session lifetime |
 | `TIDEMARK_COOKIE_SECURE` | `true` when origin is https | Secure flag on the session cookie |
+| `TIDEMARK_PASSKEY_LOGIN` | `true` | Offer passkey sign-in. `false` leaves only single sign-on on the login page (needs `TIDEMARK_OIDC_ISSUER`). Adding passkeys in Settings still works. |
+| `TIDEMARK_OIDC_ISSUER` | — | OpenID Connect issuer URL, exactly as the provider spells it (e.g. `https://auth.example.com`). Single sign-on is off unless this is set. |
+| `TIDEMARK_OIDC_CLIENT_ID` | — | Client ID (required with an issuer) |
+| `TIDEMARK_OIDC_CLIENT_SECRET` / `_FILE` | — | Client secret (required with an issuer; Tidemark is a confidential client) |
+| `TIDEMARK_OIDC_SCOPES` | `openid profile email` | Space- or comma-separated scopes. `openid` is always included. |
+| `TIDEMARK_OIDC_PROVIDER_NAME` | `SSO` | Name on the buttons: "Sign in with *name*" |
+| `TIDEMARK_OIDC_CA_FILE` | — | PEM file with extra CA certificates to trust, *in addition to* the built-in roots, when talking to the issuer (for a private CA) |
 | `TIDEMARK_STATIC_DIR` | `./static` (`/app/static` in Docker) | Built frontend |
 | `TZ` | UTC | Timezone the MCP tools use for "today" |
+
+## Single sign-on (OpenID Connect)
+
+Tidemark works with any OpenID Connect provider. It uses the authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client, discovers the endpoints from `<issuer>/.well-known/openid-configuration`, and checks the ID token's signature against the provider's keys plus `iss`, `aud`, `exp` and `nonce`.
+
+1. In the provider, create a client (confidential, with a secret) with this callback URL:
+   `https://<your Tidemark origin>/api/auth/oidc/callback`, and allow the scopes `openid profile email`.
+2. Set `TIDEMARK_OIDC_ISSUER`, `TIDEMARK_OIDC_CLIENT_ID`, `TIDEMARK_OIDC_CLIENT_SECRET_FILE` and, if you like, `TIDEMARK_OIDC_PROVIDER_NAME`. If the provider's certificate comes from a private CA, point `TIDEMARK_OIDC_CA_FILE` at that CA's PEM.
+3. Restart, sign in with a passkey, and in **Settings → Single sign-on** choose **Link single sign-on**. After that, "Sign in with *name*" works on the login page.
+
+An identity is matched by issuer and subject (`sub`), never by email, and it only signs in to the account it was linked to. Any other account at the provider gets "isn't linked" and no session. On a fresh install, first-run setup can create the owner through the provider instead.
+
+Once single sign-on works, you can set `TIDEMARK_PASSKEY_LOGIN=false` to show only the single sign-on button. Your passkeys stay stored, so setting it back to `true` brings them back.
+
+### Locked out?
+
+If the provider is gone, or you've lost every passkey, print a one-time sign-in link on the server:
+
+```sh
+docker exec -it tidemark /app/tidemark login-link   # or: tidemark login-link [username]
+```
+
+The link is valid for 15 minutes and works once. The command only runs in a terminal, so the link never lands in logs, and it keeps the token in the URL fragment, which isn't sent to your proxy. After signing in, add a passkey or link the provider again in Settings.
 
 ## Connecting an AI (MCP)
 
@@ -88,15 +120,16 @@ The same keys work as `Authorization: Bearer tdm_…` on:
 - `GET /api/summary?from=…&to=…`
 - `GET /api/days`
 
-Managing passkeys and keys, and exporting data, always require a passkey login.
+Managing passkeys, single sign-on and keys, and exporting data, always require a browser sign-in (passkey or single sign-on), not an API key.
 
 ## Security model
 
-- **Login**: WebAuthn discoverable credentials only, with user verification required, via [webauthn-rs](https://github.com/kanidm/webauthn-rs). Challenges never leave the server.
+- **Login**: WebAuthn discoverable credentials, with user verification required, via [webauthn-rs](https://github.com/kanidm/webauthn-rs). Challenges never leave the server.
+- **Single sign-on**: OpenID Connect via [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs) over rustls. State, nonce and the PKCE verifier travel in a short-lived (10 minute) `HttpOnly`, `SameSite=Lax` cookie, sealed with the server key and scoped to the callback path. It's `Lax` so it survives the redirect back from the provider. Identities are keyed by (issuer, `sub`) and must be linked explicitly. How you sign in never affects encryption.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie, stored server-side only as a SHA-256 hash. State-changing requests with a foreign `Origin` are rejected.
 - **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, scoped to read or read & write, and revocable.
 - **Encryption at rest**: each entry and each stored passkey is sealed with XChaCha20-Poly1305 under a master key that never touches the database. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. At startup Tidemark refuses to run with the wrong key.
-- **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names and API-key names/prefixes. Mood scores, tags and all text are encrypted.
+- **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, and the issuer and subject ID of a linked single sign-on account. Mood scores, tags, all text and the linked account's email are encrypted.
 - **Threat model**: this protects you if the database file, a backup or a Postgres server leaks. It does not protect against someone who controls the running server *and* the key, because the server has to decrypt data to show it to you and to the MCP tools.
 
 **Back up both** `data/` (or your Postgres database) **and** the key file, separately.
@@ -116,7 +149,8 @@ Layout:
 
 ```
 backend/    Rust (axum, sqlx Any: SQLite/Postgres, webauthn-rs, XChaCha20-Poly1305)
-  src/auth.rs     passkeys, sessions, API keys
+  src/auth.rs     passkeys, sessions, sign-in links, API keys
+  src/oidc.rs     single sign-on (OpenID Connect)
   src/entries.rs  diary CRUD + encryption
   src/stats.rs    insights & streaks
   src/mcp.rs      MCP server (Streamable HTTP, JSON responses)

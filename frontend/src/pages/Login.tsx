@@ -1,15 +1,21 @@
-import { Fingerprint, KeyRound, ShieldCheck } from 'lucide-react'
+import { Fingerprint, KeyRound, LogIn, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { useAuth } from '../lib/auth'
+import { startSso, takeSsoNotice } from '../lib/sso'
 import { loginWithPasskey, passkeysSupported, registerPasskey } from '../lib/webauthn'
 
 export default function Login() {
-  const { status, refresh } = useAuth()
+  const { status, refresh, linkError } = useAuth()
   const setup = status?.setup_required
+  const sso = status?.sso ?? null
+  const passkeys = status?.passkey_login ?? true
   const [name, setName] = useState('')
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(() => {
+    const n = sso ? takeSsoNotice(sso.provider_name) : null
+    return n?.kind === 'err' ? n.text : linkError
+  })
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true)
@@ -25,6 +31,12 @@ export default function Login() {
   }
 
   const supported = passkeysSupported()
+  const setupFields = () => ({
+    username: name.trim().toLowerCase().replace(/\s+/g, '-') || undefined,
+    display_name: name.trim() || undefined,
+    setup_token: token || undefined,
+  })
+  const setupWithSso = () => run(() => startSso({ mode: 'setup', ...setupFields() }))
 
   return (
     <div className="auth">
@@ -34,20 +46,16 @@ export default function Login() {
           <>
             <h1>Welcome to Tidemark</h1>
             <p className="muted" style={{ margin: '10px 0 26px' }}>
-              A calm, private place to notice how you feel — day by day. Let's set up your passkey; there's no password to remember.
+              A calm, private place to notice how you feel — day by day.{' '}
+              {passkeys ? "Let's set up your passkey; there's no password to remember." : `Let's set up your account with ${sso?.provider_name}.`}
             </p>
             <form
               className="stack"
               style={{ textAlign: 'left' }}
               onSubmit={(e) => {
                 e.preventDefault()
-                run(() =>
-                  registerPasskey({
-                    username: name.trim().toLowerCase().replace(/\s+/g, '-') || 'me',
-                    display_name: name.trim() || undefined,
-                    setup_token: token || undefined,
-                  }),
-                )
+                if (passkeys) run(() => registerPasskey({ ...setupFields(), username: setupFields().username ?? 'me' }))
+                else setupWithSso()
               }}
             >
               <label className="field">
@@ -61,9 +69,21 @@ export default function Login() {
                 </label>
               )}
               {error && <div className="alert">{error}</div>}
-              <button className="btn btn-primary btn-lg btn-block" disabled={busy || !supported || !name.trim()}>
-                <KeyRound size={20} /> {busy ? 'Waiting for your device…' : 'Create my passkey'}
-              </button>
+              {passkeys && (
+                <button className="btn btn-primary btn-lg btn-block" disabled={busy || !supported || !name.trim()}>
+                  <KeyRound size={20} /> {busy ? 'Waiting for your device…' : 'Create my passkey'}
+                </button>
+              )}
+              {sso && (
+                <button
+                  type={passkeys ? 'button' : 'submit'}
+                  className={`btn ${passkeys ? 'btn-soft' : 'btn-primary'} btn-lg btn-block`}
+                  disabled={busy}
+                  onClick={passkeys ? setupWithSso : undefined}
+                >
+                  <LogIn size={20} /> {busy && !passkeys ? 'Redirecting…' : `Set up with ${sso.provider_name}`}
+                </button>
+              )}
             </form>
           </>
         ) : (
@@ -77,18 +97,32 @@ export default function Login() {
                 {error}
               </div>
             )}
-            <button className="btn btn-primary btn-lg btn-block" disabled={busy || !supported} onClick={() => run(loginWithPasskey)} autoFocus>
-              <Fingerprint size={20} /> {busy ? 'Waiting for your device…' : 'Sign in with passkey'}
-            </button>
+            <div className="stack" style={{ gap: 10 }}>
+              {passkeys && (
+                <button className="btn btn-primary btn-lg btn-block" disabled={busy || !supported} onClick={() => run(loginWithPasskey)} autoFocus>
+                  <Fingerprint size={20} /> {busy ? 'Waiting for your device…' : 'Sign in with passkey'}
+                </button>
+              )}
+              {sso && (
+                <button
+                  className={`btn ${passkeys ? 'btn-soft' : 'btn-primary'} btn-lg btn-block`}
+                  disabled={busy}
+                  onClick={() => run(() => startSso({ mode: 'login' }))}
+                  autoFocus={!passkeys}
+                >
+                  <LogIn size={20} /> {busy && !passkeys ? 'Redirecting…' : `Sign in with ${sso.provider_name}`}
+                </button>
+              )}
+            </div>
           </>
         )}
-        {!supported && (
+        {passkeys && !supported && (
           <div className="alert" style={{ marginTop: 16 }}>
             This browser doesn't support passkeys. Try a recent Safari, Chrome, Edge or Firefox over HTTPS.
           </div>
         )}
         <p className="subtle row" style={{ justifyContent: 'center', marginTop: 24, gap: 6 }}>
-          <ShieldCheck size={15} /> Passkey-only sign-in · encrypted at rest
+          <ShieldCheck size={15} /> {passkeys && sso ? 'Passkey or single sign-on' : passkeys ? 'Passkey-only sign-in' : 'Single sign-on'} · encrypted at rest
         </p>
       </div>
     </div>

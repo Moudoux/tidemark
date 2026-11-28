@@ -8,6 +8,11 @@
 #    are bound to it). Passkeys require HTTPS, except on http://localhost.
 # 3. mkdir -p data && docker compose up -d, then open the URL and create your passkey.
 #
+# Optional single sign-on: uncomment the TIDEMARK_OIDC_* lines and register
+# https://mood.example.com/api/auth/oidc/callback as the client's callback URL.
+# Lost the provider? `docker compose exec tidemark /app/tidemark login-link`
+# prints a one-time sign-in link.
+#
 # By default data lives in SQLite. To use Postgres instead, uncomment the
 # `postgres` service and the TIDEMARK_DATABASE_URL_FILE lines below.
 
@@ -25,12 +30,24 @@ services:
       TIDEMARK_ENCRYPTION_KEY_FILE: /run/secrets/tidemark_key
       # Optional: require this token to create the first account.
       # TIDEMARK_SETUP_TOKEN_FILE: /run/secrets/tidemark_setup_token
+      # --- Single sign-on (any OpenID Connect provider) ---
+      # TIDEMARK_OIDC_ISSUER: https://auth.example.com
+      # TIDEMARK_OIDC_CLIENT_ID: tidemark
+      # TIDEMARK_OIDC_CLIENT_SECRET_FILE: /run/secrets/tidemark_oidc_secret
+      # TIDEMARK_OIDC_PROVIDER_NAME: Pocket ID        # "Sign in with Pocket ID"
+      # TIDEMARK_OIDC_SCOPES: openid profile email
+      # Trust a private CA (in addition to the usual roots) for the issuer:
+      # TIDEMARK_OIDC_CA_FILE: /run/secrets/lan_ca.pem
+      # Only show single sign-on on the login page, once it's linked:
+      # TIDEMARK_PASSKEY_LOGIN: "false"
       # Timezone used for "today" in MCP tools.
       TZ: Europe/London
       # --- Postgres instead of SQLite ---
       # TIDEMARK_DATABASE_URL_FILE: /run/secrets/tidemark_db_url
     secrets:
       - tidemark_key
+      # - tidemark_oidc_secret
+      # - lan_ca.pem
       # - tidemark_db_url
     volumes:
       - ./data:/data
@@ -57,6 +74,10 @@ services:
 secrets:
   tidemark_key:
     file: ./secrets/tidemark.key
+  # tidemark_oidc_secret:
+  #   file: ./secrets/oidc_client_secret
+  # lan_ca.pem:
+  #   file: ./secrets/lan_ca.pem
   # tidemark_db_url:
   #   file: ./secrets/db_url            # postgres://tidemark:<password>@postgres:5432/tidemark
   # postgres_password:

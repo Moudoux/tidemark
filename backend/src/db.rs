@@ -23,10 +23,11 @@ pub struct Db {
 }
 
 /// (version, sql). Written for SQLite; `pg_sql` adapts it for Postgres.
-/// Statements are separated by `;`.
-const MIGRATIONS: &[(i64, &str)] = &[(
-    1,
-    r#"
+/// Statements are separated by `;`. Never edit a released migration: add a new one.
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        r#"
     CREATE TABLE users (
         id TEXT PRIMARY KEY,
         username TEXT NOT NULL UNIQUE,
@@ -71,7 +72,34 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         value BLOB NOT NULL
     )
     "#,
-)];
+    ),
+    // Single sign-on. An identity is keyed by (issuer, subject), never by email,
+    // and only signs in to the account it was explicitly linked to. `label`
+    // (the email or username shown in Settings) is encrypted like everything else.
+    // `login_tokens` are the one-time links from `tidemark login-link`.
+    (
+        2,
+        r#"
+    CREATE TABLE oidc_identities (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        issuer TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        label BLOB NOT NULL,
+        created_at BIGINT NOT NULL,
+        last_used_at BIGINT,
+        UNIQUE (issuer, subject),
+        UNIQUE (user_id, issuer)
+    );
+    CREATE TABLE login_tokens (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at BIGINT NOT NULL,
+        expires_at BIGINT NOT NULL
+    )
+    "#,
+    ),
+];
 
 fn pg_sql(sqlite: &str) -> String {
     sqlite.replace("BLOB", "BYTEA")
@@ -217,11 +245,7 @@ impl Db {
             .bind(id)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.map(|r| User {
-            id: r.get(0),
-            username: r.get(1),
-            display_name: r.get(2),
-        }))
+        Ok(row.map(user_row))
     }
 
     pub async fn set_display_name(&self, id: &str, display_name: &str) -> Result<()> {
@@ -231,6 +255,148 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// The owner: the first account created.
+    pub async fn first_user(&self) -> Result<Option<User>> {
+        let row = sqlx::query(
+            "SELECT id, username, display_name FROM users ORDER BY created_at, id LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(user_row))
+    }
+
+    pub async fn find_user_by_username(&self, username: &str) -> Result<Option<User>> {
+        let row = sqlx::query("SELECT id, username, display_name FROM users WHERE username = $1")
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(user_row))
+    }
+
+    /// First-run setup through single sign-on: create the owner and link the
+    /// identity in one transaction, only if there is still no account.
+    /// Returns false if someone else finished setup first.
+    pub async fn create_owner_with_identity(
+        &self,
+        user: &User,
+        identity: &NewIdentity<'_>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let users: i64 = sqlx::query("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await?
+            .get(0);
+        if users > 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&user.id)
+        .bind(&user.username)
+        .bind(&user.display_name)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        insert_identity(&mut *tx, &user.id, identity).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    // ---- single sign-on identities ----
+
+    pub async fn find_oidc_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<IdentityRow>> {
+        let row = sqlx::query(
+            "SELECT id, user_id, issuer, subject, label, created_at, last_used_at FROM oidc_identities WHERE issuer = $1 AND subject = $2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(identity_row))
+    }
+
+    pub async fn list_oidc_identities(&self, user_id: &str) -> Result<Vec<IdentityRow>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, issuer, subject, label, created_at, last_used_at FROM oidc_identities WHERE user_id = $1 ORDER BY created_at",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(identity_row).collect())
+    }
+
+    pub async fn insert_oidc_identity(
+        &self,
+        user_id: &str,
+        identity: &NewIdentity<'_>,
+    ) -> Result<()> {
+        insert_identity(&self.pool, user_id, identity).await
+    }
+
+    pub async fn touch_oidc_identity(&self, id: &str, label: Vec<u8>) -> Result<()> {
+        sqlx::query("UPDATE oidc_identities SET last_used_at = $1, label = $2 WHERE id = $3")
+            .bind(now())
+            .bind(label)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_oidc_identity(&self, user_id: &str, id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM oidc_identities WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ---- one-time sign-in links ----
+
+    pub async fn insert_login_token(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO login_tokens (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(now())
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Redeem a sign-in link: returns its user once, then it's gone.
+    pub async fn take_login_token(&self, token_hash: &str) -> Result<Option<String>> {
+        let row = sqlx::query(
+            "SELECT user_id FROM login_tokens WHERE token_hash = $1 AND expires_at > $2",
+        )
+        .bind(token_hash)
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        // The DELETE decides who wins if the same link is opened twice at once.
+        let res = sqlx::query("DELETE FROM login_tokens WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok((res.rows_affected() == 1).then(|| row.get(0)))
     }
 
     // ---- passkeys ----
@@ -351,6 +517,10 @@ impl Db {
 
     pub async fn purge_expired_sessions(&self) -> Result<u64> {
         let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM login_tokens WHERE expires_at <= $1")
             .bind(now())
             .execute(&self.pool)
             .await?;
@@ -491,6 +661,63 @@ pub struct User {
     pub id: String,
     pub username: String,
     pub display_name: String,
+}
+
+fn user_row(r: AnyRow) -> User {
+    User {
+        id: r.get(0),
+        username: r.get(1),
+        display_name: r.get(2),
+    }
+}
+
+/// A single sign-on identity about to be linked. `label` is already encrypted.
+pub struct NewIdentity<'a> {
+    pub id: &'a str,
+    pub issuer: &'a str,
+    pub subject: &'a str,
+    pub label: Vec<u8>,
+}
+
+async fn insert_identity<'e, E>(exec: E, user_id: &str, identity: &NewIdentity<'_>) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    sqlx::query(
+        "INSERT INTO oidc_identities (id, user_id, issuer, subject, label, created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(identity.id)
+    .bind(user_id)
+    .bind(identity.issuer)
+    .bind(identity.subject)
+    .bind(identity.label.clone())
+    .bind(now())
+    .bind(now())
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+pub struct IdentityRow {
+    pub id: String,
+    pub user_id: String,
+    pub issuer: String,
+    pub subject: String,
+    pub label: Vec<u8>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+fn identity_row(r: AnyRow) -> IdentityRow {
+    IdentityRow {
+        id: r.get(0),
+        user_id: r.get(1),
+        issuer: r.get(2),
+        subject: r.get(3),
+        label: r.get(4),
+        created_at: r.get(5),
+        last_used_at: r.get(6),
+    }
 }
 
 pub struct PasskeyRow {

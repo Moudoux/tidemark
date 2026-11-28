@@ -5,6 +5,9 @@ mod db;
 mod entries;
 mod error;
 mod mcp;
+mod oidc;
+#[cfg(test)]
+mod oidc_tests;
 mod stats;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -33,6 +36,8 @@ pub struct AppState {
     pub webauthn: Arc<Webauthn>,
     pub ceremonies: auth::Ceremonies,
     pub config: Arc<Config>,
+    /// Single sign-on, when `TIDEMARK_OIDC_ISSUER` is set.
+    pub oidc: Option<Arc<oidc::Provider>>,
 }
 
 const KEY_CHECK: &[u8] = b"tidemark-key-check-v1";
@@ -67,6 +72,11 @@ fn router(state: AppState) -> Router {
         .route("/auth/login/start", post(auth::login_start))
         .route("/auth/login/finish", post(auth::login_finish))
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/login-link", post(auth::redeem_login_link))
+        .route("/auth/oidc/start", post(oidc::start))
+        .route("/auth/oidc/callback", get(oidc::callback))
+        .route("/auth/oidc/identities", get(oidc::list_identities))
+        .route("/auth/oidc/identities/{id}", delete(oidc::delete_identity))
         .route("/profile", put(auth::update_profile))
         .route("/passkeys", get(auth::list_passkeys))
         .route(
@@ -122,6 +132,19 @@ async fn serve() -> Result<()> {
     let db = Db::connect(&config.database_url).await?;
     verify_key(&db, &cipher).await?;
     let webauthn = Arc::new(auth::build_webauthn(&config)?);
+    let oidc = config
+        .oidc
+        .as_ref()
+        .map(|o| oidc::Provider::new(o, config.oidc_redirect_url()).map(Arc::new))
+        .transpose()?;
+    if let Some(o) = &config.oidc {
+        tracing::info!(
+            issuer = %o.issuer,
+            redirect = %config.oidc_redirect_url(),
+            passkey_login = config.passkey_login,
+            "single sign-on enabled"
+        );
+    }
 
     tracing::info!(
         backend = ?db.backend,
@@ -136,6 +159,7 @@ async fn serve() -> Result<()> {
         webauthn,
         ceremonies: auth::Ceremonies::default(),
         config: Arc::new(config.clone()),
+        oidc,
     };
 
     tokio::spawn(async move {
@@ -203,9 +227,10 @@ async fn healthcheck() -> Result<()> {
 fn usage() {
     eprintln!(
         "Tidemark — a private mood diary\n\n\
-         Usage:\n  tidemark [serve]          Run the server (configured via TIDEMARK_* env vars)\n  \
-         tidemark gen-key <path>   Write a new random encryption key to <path> (mode 0600)\n  \
-         tidemark healthcheck      Exit 0 if the local server is healthy"
+         Usage:\n  tidemark [serve]           Run the server (configured via TIDEMARK_* env vars)\n  \
+         tidemark gen-key <path>    Write a new random encryption key to <path> (mode 0600)\n  \
+         tidemark login-link [user] Print a one-time sign-in link (terminal only)\n  \
+         tidemark healthcheck       Exit 0 if the local server is healthy"
     );
 }
 
@@ -234,6 +259,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("healthcheck") => healthcheck().await,
+        Some("login-link") => {
+            // Before touching the database, so a piped run has no side effects.
+            auth::require_terminal()?;
+            let config = Config::from_env()?;
+            let db = Db::connect(&config.database_url).await?;
+            auth::login_link_command(&config, &db, args.get(1).map(String::as_str)).await
+        }
         Some("-h" | "--help" | "help") => {
             usage();
             Ok(())

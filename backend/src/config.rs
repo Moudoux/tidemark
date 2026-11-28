@@ -15,6 +15,91 @@ pub struct Config {
     pub setup_token: Option<String>,
     pub session_days: i64,
     pub cookie_secure: bool,
+    /// Whether passkeys can be used to sign in. Adding passkeys while signed in always works.
+    pub passkey_login: bool,
+    pub oidc: Option<OidcConfig>,
+}
+
+/// Single sign-on through any OpenID Connect provider (authorization code flow
+/// with PKCE, confidential client). Off unless `TIDEMARK_OIDC_ISSUER` is set.
+#[derive(Clone)]
+pub struct OidcConfig {
+    /// Exactly as the provider spells it (`iss` must match it character for character).
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// Scopes to request, `openid` included.
+    pub scopes: Vec<String>,
+    /// Shown on the login button: "Sign in with <provider_name>".
+    pub provider_name: String,
+    /// Extra PEM CA certificates trusted (in addition to the default roots)
+    /// when talking to the issuer.
+    pub ca_file: Option<PathBuf>,
+}
+
+// Never print the client secret, not even in a debug log of the config.
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("scopes", &self.scopes)
+            .field("provider_name", &self.provider_name)
+            .field("ca_file", &self.ca_file)
+            .finish()
+    }
+}
+
+fn bool_var(name: &str, default: bool) -> Result<bool> {
+    match var(name).as_deref() {
+        Some("true" | "1") => Ok(true),
+        Some("false" | "0") => Ok(false),
+        Some(other) => bail!("{name} must be true/false, got {other}"),
+        None => Ok(default),
+    }
+}
+
+/// `openid profile email` by default; `openid` is always included.
+fn parse_scopes(raw: Option<&str>) -> Vec<String> {
+    let mut scopes = vec!["openid".to_string()];
+    for s in raw
+        .unwrap_or("openid profile email")
+        .split([' ', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !scopes.iter().any(|x| x == s) {
+            scopes.push(s.to_string());
+        }
+    }
+    scopes
+}
+
+impl OidcConfig {
+    fn from_env() -> Result<Option<Self>> {
+        let Some(issuer) = var("TIDEMARK_OIDC_ISSUER") else {
+            return Ok(None);
+        };
+        let issuer = issuer.trim().to_string();
+        let url: Url = issuer
+            .parse()
+            .context("TIDEMARK_OIDC_ISSUER must be a URL such as https://auth.example.com")?;
+        if url.scheme() != "https" {
+            tracing::warn!("TIDEMARK_OIDC_ISSUER is not https; only do this for local testing");
+        }
+        Ok(Some(Self {
+            issuer,
+            client_id: var("TIDEMARK_OIDC_CLIENT_ID")
+                .context("TIDEMARK_OIDC_ISSUER is set, so TIDEMARK_OIDC_CLIENT_ID is required")?,
+            client_secret: var_or_file("TIDEMARK_OIDC_CLIENT_SECRET")?.context(
+                "TIDEMARK_OIDC_ISSUER is set, so TIDEMARK_OIDC_CLIENT_SECRET (or _FILE) is required",
+            )?,
+            scopes: parse_scopes(var("TIDEMARK_OIDC_SCOPES").as_deref()),
+            provider_name: var("TIDEMARK_OIDC_PROVIDER_NAME").unwrap_or_else(|| "SSO".into()),
+            ca_file: var("TIDEMARK_OIDC_CA_FILE").map(PathBuf::from),
+        }))
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -55,12 +140,15 @@ impl Config {
             .transpose()?
             .unwrap_or_default();
 
-        let cookie_secure = match var("TIDEMARK_COOKIE_SECURE").as_deref() {
-            Some("true" | "1") => true,
-            Some("false" | "0") => false,
-            Some(other) => bail!("TIDEMARK_COOKIE_SECURE must be true/false, got {other}"),
-            None => rp_origin.scheme() == "https",
-        };
+        let cookie_secure = bool_var("TIDEMARK_COOKIE_SECURE", rp_origin.scheme() == "https")?;
+        let passkey_login = bool_var("TIDEMARK_PASSKEY_LOGIN", true)?;
+        let oidc = OidcConfig::from_env()?;
+        if !passkey_login && oidc.is_none() {
+            bail!(
+                "TIDEMARK_PASSKEY_LOGIN=false needs single sign-on (TIDEMARK_OIDC_ISSUER), \
+                 or nobody could sign in"
+            );
+        }
 
         Ok(Self {
             bind: var("TIDEMARK_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
@@ -80,7 +168,17 @@ impl Config {
                 .context("TIDEMARK_SESSION_DAYS must be a number")?
                 .unwrap_or(30),
             cookie_secure,
+            passkey_login,
+            oidc,
         })
+    }
+
+    /// Where the OpenID provider sends the browser back. Register this URL with the provider.
+    pub fn oidc_redirect_url(&self) -> String {
+        format!(
+            "{}/api/auth/oidc/callback",
+            self.rp_origin.origin().ascii_serialization()
+        )
     }
 
     pub fn encryption_key() -> Result<String> {
@@ -95,5 +193,23 @@ impl Config {
             .chain(self.extra_origins.iter())
             .map(|u| u.origin().ascii_serialization())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes_default_and_always_openid() {
+        assert_eq!(parse_scopes(None), ["openid", "profile", "email"]);
+        assert_eq!(
+            parse_scopes(Some("email, groups")),
+            ["openid", "email", "groups"]
+        );
+        assert_eq!(
+            parse_scopes(Some("openid email openid")),
+            ["openid", "email"]
+        );
     }
 }

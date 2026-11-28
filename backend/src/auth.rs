@@ -1,4 +1,5 @@
-//! Passkey-only authentication, sessions and API-key bearer auth.
+//! Passkey authentication, sessions, one-time sign-in links and API-key bearer auth.
+//! Single sign-on (OpenID Connect) lives in `oidc.rs` and ends in the same sessions.
 
 use std::{
     collections::HashMap,
@@ -9,7 +10,7 @@ use std::{
 use axum::{
     Json,
     extract::{FromRequestParts, Path, State},
-    http::{Method, header, request::Parts},
+    http::{HeaderMap, Method, header, request::Parts},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::Engine;
@@ -121,7 +122,8 @@ impl AuthUser {
         match self.via {
             Via::Session => Ok(()),
             _ => Err(AppError::Forbidden(
-                "This action requires signing in with a passkey.".into(),
+                "This action requires signing in (passkey or single sign-on), not an API key."
+                    .into(),
             )),
         }
     }
@@ -204,7 +206,12 @@ impl FromRequestParts<AppState> for AuthUser {
 }
 
 fn check_origin(parts: &Parts, state: &AppState) -> AppResult<()> {
-    let Some(origin) = parts.headers.get(header::ORIGIN) else {
+    check_origin_headers(&parts.headers, state)
+}
+
+/// State-changing requests from a browser must come from our own origin.
+pub(crate) fn check_origin_headers(headers: &HeaderMap, state: &AppState) -> AppResult<()> {
+    let Some(origin) = headers.get(header::ORIGIN) else {
         return Ok(()); // non-browser clients / same-origin GET-like navigations
     };
     let origin = origin.to_str().unwrap_or_default();
@@ -236,7 +243,11 @@ impl FromRequestParts<AppState> for MaybeAuth {
 // Sessions
 // ---------------------------------------------------------------------------
 
-async fn start_session(state: &AppState, jar: CookieJar, user_id: &str) -> AppResult<CookieJar> {
+pub(crate) async fn start_session(
+    state: &AppState,
+    jar: CookieJar,
+    user_id: &str,
+) -> AppResult<CookieJar> {
     let token = crypto::random_token(32);
     let max_age = state.config.session_days * 86_400;
     state
@@ -276,6 +287,10 @@ pub async fn logout(
 pub struct Status {
     setup_required: bool,
     setup_token_required: bool,
+    /// Whether the login page offers passkeys.
+    passkey_login: bool,
+    /// `{ provider_name }` when single sign-on is configured.
+    sso: Option<Value>,
     authenticated: bool,
     user: Option<User>,
 }
@@ -292,6 +307,8 @@ pub async fn status(
     Ok(Json(Status {
         setup_required: users == 0,
         setup_token_required: users == 0 && state.config.setup_token.is_some(),
+        passkey_login: state.config.passkey_login,
+        sso: crate::oidc::public_info(&state),
         authenticated: user.is_some(),
         user,
     }))
@@ -318,7 +335,7 @@ pub async fn update_profile(
     Ok(Json(user))
 }
 
-fn clean_name(s: &str, max: usize) -> AppResult<String> {
+pub(crate) fn clean_name(s: &str, max: usize) -> AppResult<String> {
     let s = s.trim();
     if s.is_empty() || s.chars().count() > max {
         return Err(AppError::BadRequest(format!(
@@ -326,6 +343,58 @@ fn clean_name(s: &str, max: usize) -> AppResult<String> {
         )));
     }
     Ok(s.to_string())
+}
+
+/// First-run setup is gated by `TIDEMARK_SETUP_TOKEN`, if set.
+pub(crate) fn check_setup_token(state: &AppState, given: Option<&str>) -> AppResult<()> {
+    if let Some(expected) = &state.config.setup_token {
+        let given = given.unwrap_or_default();
+        if !ct_eq(given.trim().as_bytes(), expected.as_bytes()) {
+            return Err(AppError::Forbidden("That setup token isn't right.".into()));
+        }
+    }
+    Ok(())
+}
+
+/// The ways a user can currently sign in, to refuse changes that would lock them out.
+pub(crate) struct SignInMethods {
+    pub passkeys: usize,
+    pub sso: usize,
+}
+
+impl SignInMethods {
+    pub fn total(&self) -> usize {
+        self.passkeys + self.sso
+    }
+}
+
+pub(crate) async fn sign_in_methods(state: &AppState, user_id: &str) -> AppResult<SignInMethods> {
+    let passkeys = if state.config.passkey_login {
+        state.db.list_passkeys(user_id).await?.len()
+    } else {
+        0
+    };
+    let sso = match state.oidc.as_deref() {
+        Some(p) => state
+            .db
+            .list_oidc_identities(user_id)
+            .await?
+            .iter()
+            .filter(|r| r.issuer == p.issuer())
+            .count(),
+        None => 0,
+    };
+    Ok(SignInMethods { passkeys, sso })
+}
+
+fn require_passkey_login(state: &AppState) -> AppResult<()> {
+    if state.config.passkey_login {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(
+            "Passkey sign-in is turned off on this server.".into(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -364,12 +433,12 @@ pub async fn register_start(
                     "Registration is closed. Sign in to add another passkey.".into(),
                 ));
             }
-            if let Some(expected) = &state.config.setup_token {
-                let given = body.setup_token.as_deref().unwrap_or_default();
-                if !ct_eq(given.trim().as_bytes(), expected.as_bytes()) {
-                    return Err(AppError::Forbidden("That setup token isn't right.".into()));
-                }
+            if !state.config.passkey_login {
+                return Err(AppError::Forbidden(
+                    "Passkey sign-in is turned off. Set up with single sign-on instead.".into(),
+                ));
             }
+            check_setup_token(&state, body.setup_token.as_deref())?;
             let username = clean_name(body.username.as_deref().unwrap_or("me"), 64)?;
             let display_name = match body.display_name.as_deref() {
                 Some(d) if !d.trim().is_empty() => clean_name(d, 64)?,
@@ -501,6 +570,7 @@ pub async fn register_finish(
 // ---------------------------------------------------------------------------
 
 pub async fn login_start(State(state): State<AppState>) -> AppResult<Json<Value>> {
+    require_passkey_login(&state)?;
     let (mut rcr, auth_state) = state
         .webauthn
         .start_discoverable_authentication()
@@ -524,6 +594,7 @@ pub async fn login_finish(
     jar: CookieJar,
     Json(body): Json<LoginFinish>,
 ) -> AppResult<(CookieJar, Json<Value>)> {
+    require_passkey_login(&state)?;
     let Some(Ceremony::Login(auth_state)) = state.ceremonies.take(&body.challenge_id).await else {
         return Err(AppError::BadRequest(
             "That request expired. Please try again.".into(),
@@ -631,9 +702,12 @@ pub async fn delete_passkey(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     auth.require_session()?;
-    if state.db.list_passkeys(&auth.user_id).await?.len() <= 1 {
+    let methods = sign_in_methods(&state, &auth.user_id).await?;
+    // Removing a passkey only costs a sign-in method while passkey sign-in is on.
+    let after = methods.total() - methods.passkeys.min(1);
+    if after == 0 {
         return Err(AppError::BadRequest(
-            "You can't remove your only passkey — you'd be locked out.".into(),
+            "You can't remove your only way to sign in — you'd be locked out.".into(),
         ));
     }
     if !state.db.delete_passkey(&auth.user_id, &id).await? {
@@ -697,4 +771,84 @@ pub async fn delete_api_key(
         return Err(AppError::NotFound);
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// One-time sign-in links (`tidemark login-link`): the way back in when the
+// identity provider is gone or every passkey is lost.
+// ---------------------------------------------------------------------------
+
+const LOGIN_LINK_MINUTES: i64 = 15;
+
+/// The sign-in link is a credential: refuse to print it anywhere but a terminal.
+pub fn require_terminal() -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() {
+        anyhow::bail!(
+            "`tidemark login-link` prints a sign-in link, so it only runs in a terminal \
+             (for Docker: docker exec -it <container> /app/tidemark login-link)"
+        );
+    }
+    Ok(())
+}
+
+/// `tidemark login-link [username]`: print a one-time sign-in link. The link is
+/// a credential, so it only goes to an interactive terminal, never to logs.
+pub async fn login_link_command(
+    config: &crate::config::Config,
+    db: &db::Db,
+    username: Option<&str>,
+) -> anyhow::Result<()> {
+    require_terminal()?;
+    let user = match username {
+        Some(u) => db.find_user_by_username(u).await?,
+        None => db.first_user().await?,
+    }
+    .ok_or_else(|| anyhow::anyhow!("no such account (has setup been done?)"))?;
+    let token = crypto::random_token(32);
+    db.insert_login_token(
+        &sha256_hex(&token),
+        &user.id,
+        db::now() + LOGIN_LINK_MINUTES * 60,
+    )
+    .await?;
+    // The token rides in the fragment, so it never reaches proxy or server logs.
+    println!(
+        "Open this link within {LOGIN_LINK_MINUTES} minutes to sign in as {}. It works once.\n",
+        user.username
+    );
+    println!(
+        "  {}/#login={token}\n",
+        config.rp_origin.origin().ascii_serialization()
+    );
+    println!("Then add a passkey or link single sign-on again in Settings.");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct RedeemLink {
+    token: String,
+}
+
+/// `POST /api/auth/login-link`: trade a one-time link for a session.
+pub async fn redeem_login_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(body): Json<RedeemLink>,
+) -> AppResult<(CookieJar, Json<Value>)> {
+    check_origin_headers(&headers, &state)?;
+    let user_id = state
+        .db
+        .take_login_token(&sha256_hex(body.token.trim()))
+        .await?
+        .ok_or_else(|| {
+            AppError::BadRequest(
+                "That sign-in link has expired or was already used. Create a new one.".into(),
+            )
+        })?;
+    tracing::info!(user = %user_id, "signed in with a one-time link");
+    let jar = start_session(&state, jar, &user_id).await?;
+    let user = state.db.get_user(&user_id).await?;
+    Ok((jar, Json(json!({ "ok": true, "user": user }))))
 }
