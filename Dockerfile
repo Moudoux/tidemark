@@ -29,10 +29,15 @@ RUN apk add --no-cache clang lld file
 ARG TARGETPLATFORM
 RUN xx-apk add --no-cache musl-dev gcc
 WORKDIR /src
-COPY backend/ ./
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=tidemark-target-${TARGETPLATFORM},target=/src/target \
-    xx-cargo build --release --locked \
+# Dependencies first, in their own layer: it only changes with Cargo.toml or
+# Cargo.lock, so CI's layer cache (type=gha) skips recompiling ~300 crates on
+# every push. No cache mounts here on purpose: the gha cache doesn't save them.
+COPY backend/Cargo.toml backend/Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+ && xx-cargo build --release --locked \
+ && rm -rf src target/*/release/.fingerprint/tidemark-* target/*/release/deps/tidemark-*
+COPY backend/src ./src
+RUN xx-cargo build --release --locked \
  && xx-verify --static target/$(xx-cargo --print-target-triple)/release/tidemark \
  && cp target/$(xx-cargo --print-target-triple)/release/tidemark /tidemark \
  && mkdir -p /data
