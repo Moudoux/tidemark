@@ -37,6 +37,35 @@ export interface AuthStatus {
   sso: { provider_name: string } | null
   authenticated: boolean
   user: User | null
+  /** Whether the signed-in user's diary key is in memory (see docs/encryption-design.md). */
+  vault: VaultState | null
+}
+
+export type VaultState = 'setup' | 'locked' | 'unlocked'
+
+export interface Unlocker {
+  id: string
+  kind: 'prf' | 'passphrase' | 'recovery'
+  passkey_id: string | null
+  /** The passkey's name, for passkey unlockers. */
+  name: string | null
+  created_at: number
+  last_used_at: number | null
+}
+
+export interface VaultInfo {
+  state: VaultState
+  unlockers: Unlocker[]
+  passkeys: { id: string; name: string; unlocks: boolean }[]
+  /** Entries that setup will re-encrypt with the new key. */
+  entries_to_migrate: number
+  min_passphrase_chars: number
+}
+
+/** After setup, the one time the recovery code is shown. */
+export interface VaultResult {
+  state: VaultState
+  recovery_code?: string | null
 }
 
 export interface SsoIdentity {
@@ -104,9 +133,11 @@ export interface ApiKey {
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  code?: string
+  constructor(status: number, message: string, code?: string) {
     super(message)
     this.status = status
+    this.code = code
   }
 }
 
@@ -119,14 +150,18 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   })
   if (!res.ok) {
     let msg = `Request failed (${res.status})`
+    let code: string | undefined
     try {
       const j = await res.json()
       if (j?.error) msg = j.error
+      code = j?.code
     } catch {
       /* not JSON */
     }
     if (res.status === 401) window.dispatchEvent(new Event('tidemark:unauthorized'))
-    throw new ApiError(res.status, msg)
+    // The diary got locked (e.g. "Lock now" in another tab): show the unlock screen.
+    if (res.status === 423) window.dispatchEvent(new Event('tidemark:vault'))
+    throw new ApiError(res.status, msg, code)
   }
   return res.json() as Promise<T>
 }
@@ -144,7 +179,7 @@ export const api = {
   registerStart: (body: { username?: string; display_name?: string; setup_token?: string }) =>
     request<{ challenge_id: string; options: { publicKey: unknown } }>('POST', '/auth/register/start', body),
   registerFinish: (body: { challenge_id: string; credential: unknown; name?: string }) =>
-    request<{ ok: boolean; user: User }>('POST', '/auth/register/finish', body),
+    request<{ ok: boolean; user: User; passkey_id: string }>('POST', '/auth/register/finish', body),
   loginStart: () => request<{ challenge_id: string; options: { publicKey: unknown } }>('POST', '/auth/login/start'),
   loginFinish: (body: { challenge_id: string; credential: unknown }) =>
     request<{ ok: boolean; user: User }>('POST', '/auth/login/finish', body),
@@ -167,6 +202,19 @@ export const api = {
   passkeys: () => request<Passkey[]>('GET', '/passkeys'),
   renamePasskey: (id: string, name: string) => request('PATCH', `/passkeys/${encodeURIComponent(id)}`, { name }),
   deletePasskey: (id: string) => request('DELETE', `/passkeys/${encodeURIComponent(id)}`),
+
+  vault: () => request<VaultInfo>('GET', '/vault'),
+  vaultPasskeyStart: (passkey_id?: string) =>
+    request<{ challenge_id: string; options: { publicKey: unknown } }>('POST', '/vault/passkey/start', { passkey_id }),
+  vaultPasskeyFinish: (body: { challenge_id: string; credential: unknown; prf?: string }) =>
+    request<VaultResult>('POST', '/vault/passkey/finish', body),
+  setPassphrase: (passphrase: string) => request<VaultResult>('POST', '/vault/passphrase', { passphrase }),
+  unlockWithPassphrase: (passphrase: string) => request<VaultResult>('POST', '/vault/unlock/passphrase', { passphrase }),
+  unlockWithRecoveryCode: (code: string) => request<VaultResult>('POST', '/vault/unlock/recovery', { code }),
+  newRecoveryCode: () => request<{ recovery_code: string }>('POST', '/vault/recovery'),
+  removeUnlocker: (id: string) => request('DELETE', `/vault/unlockers/${encodeURIComponent(id)}`),
+  lockVault: () => request<VaultResult>('POST', '/vault/lock'),
+  resetVault: (confirm: string) => request<VaultResult>('POST', '/vault/reset', { confirm }),
 
   apiKeys: () => request<ApiKey[]>('GET', '/keys'),
   createApiKey: (name: string, scope: 'read' | 'readwrite') =>

@@ -9,6 +9,9 @@ mod oidc;
 #[cfg(test)]
 mod oidc_tests;
 mod stats;
+mod vault;
+#[cfg(test)]
+mod vault_tests;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
@@ -32,7 +35,11 @@ use crate::{config::Config, crypto::Cipher, db::Db};
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
+    /// The server key: seals metadata (stored passkeys, SSO labels, the SSO
+    /// flow cookie) and entries not yet moved to a user's own key.
     pub cipher: Cipher,
+    /// Users' unlocked data keys, in memory only (see `vault.rs`).
+    pub keyring: vault::Keyring,
     pub webauthn: Arc<Webauthn>,
     pub ceremonies: auth::Ceremonies,
     pub config: Arc<Config>,
@@ -85,6 +92,16 @@ fn router(state: AppState) -> Router {
         )
         .route("/keys", get(auth::list_api_keys).post(auth::create_api_key))
         .route("/keys/{id}", delete(auth::delete_api_key))
+        .route("/vault", get(vault::info))
+        .route("/vault/passkey/start", post(vault::passkey_start))
+        .route("/vault/passkey/finish", post(vault::passkey_finish))
+        .route("/vault/passphrase", post(vault::set_passphrase))
+        .route("/vault/unlock/passphrase", post(vault::unlock_passphrase))
+        .route("/vault/unlock/recovery", post(vault::unlock_recovery))
+        .route("/vault/recovery", post(vault::new_recovery_code))
+        .route("/vault/unlockers/{id}", delete(vault::delete_unlocker))
+        .route("/vault/lock", post(vault::lock))
+        .route("/vault/reset", post(vault::reset))
         .route("/entries", get(entries::list))
         .route(
             "/entries/{day}",
@@ -126,7 +143,24 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Users' data keys live in this process's memory: keep them out of core dumps
+/// and stop other processes of the same user from reading it through /proc.
+fn harden_process() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: prctl(PR_SET_DUMPABLE) only changes a flag on this process.
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if rc != 0 {
+            tracing::warn!(
+                "couldn't disable core dumps: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 async fn serve() -> Result<()> {
+    harden_process();
     let config = Config::from_env()?;
     let cipher = Cipher::from_encoded(&Config::encryption_key()?)?;
     let db = Db::connect(&config.database_url).await?;
@@ -156,6 +190,7 @@ async fn serve() -> Result<()> {
     let state = AppState {
         db: db.clone(),
         cipher,
+        keyring: vault::Keyring::default(),
         webauthn,
         ceremonies: auth::Ceremonies::default(),
         config: Arc::new(config.clone()),

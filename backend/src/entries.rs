@@ -1,4 +1,5 @@
-//! Diary entries: one per day, stored fully encrypted.
+//! Diary entries: one per day, each sealed with its owner's data key
+//! (`vault.rs`), so they can only be read while that user is unlocked.
 
 use axum::{
     Json,
@@ -14,6 +15,7 @@ use crate::{
     db::EntryRow,
     error::{AppError, AppResult},
     stats::{self, Summary},
+    vault::{self, UserKey},
 };
 
 const MAX_TEXT: usize = 20_000;
@@ -135,12 +137,13 @@ pub fn parse_day(s: &str) -> AppResult<NaiveDate> {
         .map_err(|_| AppError::BadRequest(format!("'{s}' is not a date (expected YYYY-MM-DD)")))
 }
 
-fn entry_aad(user_id: &str, day: &str) -> String {
+pub(crate) fn entry_aad(user_id: &str, day: &str) -> String {
     format!("entry:{user_id}:{day}")
 }
 
-fn open(state: &AppState, user_id: &str, row: EntryRow) -> AppResult<Entry> {
-    let data: EntryData = state
+/// Entries are sealed with the user's own data key, never the server key.
+fn open(key: &UserKey, user_id: &str, row: EntryRow) -> AppResult<Entry> {
+    let data: EntryData = key
         .cipher
         .decrypt_json(&entry_aad(user_id, &row.day), &row.data)?;
     Ok(Entry {
@@ -159,16 +162,18 @@ pub async fn load_range(
     from: NaiveDate,
     to: NaiveDate,
 ) -> AppResult<Vec<Entry>> {
+    let key = vault::key_for(state, user_id).await?;
     let rows = state
         .db
         .list_entries(user_id, &from.to_string(), &to.to_string())
         .await?;
-    rows.into_iter().map(|r| open(state, user_id, r)).collect()
+    rows.into_iter().map(|r| open(&key, user_id, r)).collect()
 }
 
 pub async fn load_one(state: &AppState, user_id: &str, day: NaiveDate) -> AppResult<Option<Entry>> {
+    let key = vault::key_for(state, user_id).await?;
     match state.db.get_entry(user_id, &day.to_string()).await? {
-        Some(r) => Ok(Some(open(state, user_id, r)?)),
+        Some(r) => Ok(Some(open(&key, user_id, r)?)),
         None => Ok(None),
     }
 }
@@ -181,7 +186,8 @@ pub async fn save(
 ) -> AppResult<Entry> {
     let data = data.validate()?;
     let key = day.to_string();
-    let sealed = state
+    let sealed = vault::key_for(state, user_id)
+        .await?
         .cipher
         .encrypt_json(&entry_aad(user_id, &key), &data)?;
     state.db.upsert_entry(user_id, &key, sealed).await?;
@@ -286,6 +292,7 @@ pub async fn delete(
 ) -> AppResult<Json<Value>> {
     auth.require_write()?;
     let day = parse_day(&day)?;
+    vault::key_for(&state, &auth.user_id).await?;
     if !state
         .db
         .delete_entry(&auth.user_id, &day.to_string())
@@ -297,6 +304,7 @@ pub async fn delete(
 }
 
 pub async fn days(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Vec<String>>> {
+    vault::key_for(&state, &auth.user_id).await?;
     Ok(Json(state.db.entry_days(&auth.user_id).await?))
 }
 
@@ -316,14 +324,7 @@ pub async fn export(State(state): State<AppState>, auth: AuthUser) -> AppResult<
     auth.require_session()?;
     let from = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
     let to = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
-    let rows = state
-        .db
-        .list_entries(&auth.user_id, &from.to_string(), &to.to_string())
-        .await?;
-    let entries: Vec<Entry> = rows
-        .into_iter()
-        .map(|r| open(&state, &auth.user_id, r))
-        .collect::<AppResult<_>>()?;
+    let entries = load_range(&state, &auth.user_id, from, to).await?;
     Ok(Json(json!({
         "app": "tidemark",
         "exported_at": chrono::Utc::now().to_rfc3339(),

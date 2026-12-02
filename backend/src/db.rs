@@ -99,6 +99,31 @@ const MIGRATIONS: &[(i64, &str)] = &[
     )
     "#,
     ),
+    // Per-user data keys (docs/encryption-design.md). A user with a vault has
+    // their entries sealed with their own key, which is only ever stored wrapped
+    // by an unlocker: a passkey's PRF output, a passphrase or a recovery code.
+    (
+        3,
+        r#"
+    CREATE TABLE vaults (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        created_at BIGINT NOT NULL
+    );
+    CREATE TABLE unlockers (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        passkey_id TEXT REFERENCES passkeys(id) ON DELETE CASCADE,
+        salt BLOB NOT NULL,
+        params TEXT,
+        wrapped BLOB NOT NULL,
+        created_at BIGINT NOT NULL,
+        last_used_at BIGINT
+    );
+    CREATE INDEX unlockers_user ON unlockers(user_id);
+    CREATE UNIQUE INDEX unlockers_passkey ON unlockers(passkey_id)
+    "#,
+    ),
 ];
 
 fn pg_sql(sqlite: &str) -> String {
@@ -640,6 +665,127 @@ impl Db {
         Ok(res.rows_affected() > 0)
     }
 
+    // ---- vaults and unlockers ----
+
+    pub async fn has_vault(&self, user_id: &str) -> Result<bool> {
+        Ok(sqlx::query("SELECT 1 FROM vaults WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    pub async fn count_entries(&self, user_id: &str) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) FROM entries WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get::<i64, _>(0))
+    }
+
+    /// Create a user's vault with its first unlockers, re-sealing every entry
+    /// that's still under the server key with `reseal(day, sealed)`, all in one
+    /// transaction. Returns false if the user already has a vault.
+    pub async fn create_vault(
+        &self,
+        user_id: &str,
+        unlockers: &[NewUnlocker],
+        reseal: impl Fn(&str, &[u8]) -> Result<Vec<u8>>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO vaults (user_id, created_at) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let rows = sqlx::query("SELECT day, data FROM entries WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        for row in rows {
+            let day: String = row.get(0);
+            let data: Vec<u8> = row.get(1);
+            let resealed = reseal(&day, &data)
+                .with_context(|| format!("re-encrypting the entry for {day}"))?;
+            sqlx::query("UPDATE entries SET data = $1 WHERE user_id = $2 AND day = $3")
+                .bind(resealed)
+                .bind(user_id)
+                .bind(&day)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for u in unlockers {
+            insert_unlocker(&mut *tx, user_id, u).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn list_unlockers(&self, user_id: &str) -> Result<Vec<UnlockerRow>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, kind, passkey_id, salt, params, wrapped, created_at, last_used_at \
+             FROM unlockers WHERE user_id = $1 ORDER BY created_at, id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(unlocker_row).collect())
+    }
+
+    pub async fn insert_unlocker(&self, user_id: &str, u: &NewUnlocker) -> Result<()> {
+        insert_unlocker(&self.pool, user_id, u).await
+    }
+
+    /// Swap the user's unlockers of `kind` for `u` (a new passphrase or recovery code).
+    pub async fn replace_unlocker(&self, user_id: &str, u: &NewUnlocker) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM unlockers WHERE user_id = $1 AND kind = $2")
+            .bind(user_id)
+            .bind(&u.kind)
+            .execute(&mut *tx)
+            .await?;
+        insert_unlocker(&mut *tx, user_id, u).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn touch_unlocker(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE unlockers SET last_used_at = $1 WHERE id = $2")
+            .bind(now())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_unlocker(&self, user_id: &str, id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM unlockers WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Forget a user's vault and everything sealed with it, in one transaction.
+    pub async fn reset_vault(&self, user_id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for sql in [
+            "DELETE FROM entries WHERE user_id = $1",
+            "DELETE FROM unlockers WHERE user_id = $1",
+            "DELETE FROM vaults WHERE user_id = $1",
+        ] {
+            sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     // ---- entries ----
 
     pub async fn upsert_entry(&self, user_id: &str, day: &str, data: Vec<u8>) -> Result<()> {
@@ -809,6 +955,64 @@ fn api_key_row(r: AnyRow) -> ApiKeyRow {
         scope: r.get(4),
         created_at: r.get(5),
         last_used_at: r.get(6),
+    }
+}
+
+/// A wrapped copy of a user's data key. `wrapped` is already sealed.
+pub struct NewUnlocker {
+    pub id: String,
+    /// `prf`, `passphrase` or `recovery`.
+    pub kind: String,
+    pub passkey_id: Option<String>,
+    pub salt: Vec<u8>,
+    pub params: Option<String>,
+    pub wrapped: Vec<u8>,
+}
+
+async fn insert_unlocker<'e, E>(exec: E, user_id: &str, u: &NewUnlocker) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Any>,
+{
+    sqlx::query(
+        "INSERT INTO unlockers (id, user_id, kind, passkey_id, salt, params, wrapped, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(&u.id)
+    .bind(user_id)
+    .bind(&u.kind)
+    .bind(u.passkey_id.clone())
+    .bind(u.salt.clone())
+    .bind(u.params.clone())
+    .bind(u.wrapped.clone())
+    .bind(now())
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+pub struct UnlockerRow {
+    pub id: String,
+    pub user_id: String,
+    pub kind: String,
+    pub passkey_id: Option<String>,
+    pub salt: Vec<u8>,
+    pub params: Option<String>,
+    pub wrapped: Vec<u8>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+fn unlocker_row(r: AnyRow) -> UnlockerRow {
+    UnlockerRow {
+        id: r.get(0),
+        user_id: r.get(1),
+        kind: r.get(2),
+        passkey_id: r.get(3),
+        salt: r.get(4),
+        params: r.get(5),
+        wrapped: r.get(6),
+        created_at: r.get(7),
+        last_used_at: r.get(8),
     }
 }
 

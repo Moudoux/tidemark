@@ -5,7 +5,7 @@ A private, gentle mood diary. Check in each day through a short wizard that chee
 - **Daily check-in wizard**: overall mood, then optional happiness, stress, energy, anxiety, sleep, feelings, activities, "did anything happen?", gratitude and a free-form journal. Each step responds to what you share with an encouraging message.
 - **Insights**: mood over time, how you felt on each scale, a calendar ("year in pixels"), mood mix, which activities and feelings line up with better or harder days, weekday patterns, streaks and moments worth remembering. Views cover a week, a month, 90 days or a year.
 - **Passkeys or single sign-on**: no passwords. Add one passkey per device, or a hardware security key, and optionally sign in through any OpenID Connect provider (Pocket ID, Authelia, Keycloak, …).
-- **Encrypted at rest**: every entry is sealed with XChaCha20-Poly1305 before it reaches the database.
+- **Your own key**: every user's entries are sealed with their own key, which only their passkey (via the WebAuthn PRF extension), a passphrase or a recovery code can unlock. A stolen disk or backup is unreadable. After a restart, each user unlocks once and it stays unlocked until the next restart.
 - **AI-ready**: an MCP server and REST API with scoped API keys let an assistant like Claude analyse your entries and support you.
 - **SQLite by default, Postgres optional**: one small static binary, and a multi-arch (amd64/arm64) Docker image.
 - Responsive on phone and desktop, with light and dark themes.
@@ -17,7 +17,8 @@ mkdir tidemark && cd tidemark
 curl -O https://raw.githubusercontent.com/Moudoux/tidemark/main/compose.yaml
 mkdir -p secrets data
 
-# Create the encryption key once. Back it up: without it your diary can't be decrypted.
+# Create the server key once and back it up. It seals metadata (and entries
+# written before per-user keys); each user's diary has its own key on top.
 docker run --rm -v "$PWD/secrets:/out" --user "$(id -u):$(id -g)" \
   ghcr.io/moudoux/tidemark:latest gen-key /out/tidemark.key
 
@@ -25,7 +26,7 @@ docker run --rm -v "$PWD/secrets:/out" --user "$(id -u):$(id -g)" \
 docker compose up -d
 ```
 
-Open the URL and create your passkey. The first visitor becomes the owner, and after that registration closes (unless you turn on single sign-on auto-registration, below). To protect the window before you set it up, set `TIDEMARK_SETUP_TOKEN` (or `_FILE`).
+Open the URL and create your passkey. Right after signing in for the first time, each user chooses how to unlock their diary: a passkey, or a passphrase for browsers and password managers whose passkeys can't (see below). The first visitor becomes the owner, and after that registration closes (unless you turn on single sign-on auto-registration, below). To protect the window before you set it up, set `TIDEMARK_SETUP_TOKEN` (or `_FILE`).
 
 Passkeys need HTTPS (or `http://localhost`), so put Tidemark behind a TLS reverse proxy such as Caddy, Traefik or nginx.
 
@@ -131,7 +132,21 @@ The same keys work as `Authorization: Bearer tdm_…` on:
 - `GET /api/summary?from=…&to=…`
 - `GET /api/days`
 
-Managing passkeys, single sign-on and keys, and exporting data, always require a browser sign-in (passkey or single sign-on), not an API key.
+Managing passkeys, single sign-on, keys and encryption, and exporting data, always require a browser sign-in (passkey or single sign-on), not an API key.
+
+While the owner of a key hasn't unlocked their diary since the server started, the API and MCP answer that it's locked (HTTP 423 with `"code": "vault_locked"`). Sign in to the web app once to unlock it.
+
+## Unlocking your diary
+
+Signing in and unlocking are separate. Signing in (passkey, single sign-on or a sign-in link) proves who you are; unlocking gives the server your diary's key, which it keeps in memory until it restarts or you choose **Lock now**. Each user unlocks only their own diary.
+
+- **Passkey (recommended)**: uses the WebAuthn PRF extension, so the passkey itself derives your key after a touch, PIN or biometric check. Works with platform passkeys in Chrome, Edge and Safari, Google Password Manager, and YubiKey 5 / Bio security keys. Firefox and some password managers (e.g. Bitwarden as the passkey provider) don't support it yet. Security keys only enable it on passkeys created by this version or later.
+- **Passphrase**: works everywhere. It's stretched with Argon2id, but anyone with your disk can guess offline, so use four or more random words.
+- **Recovery code**: shown once at setup. If you lose every passkey and your passphrase, it's the only way back in. Nobody, including the server's owner, can recover a diary without one of these.
+
+Manage them in **Settings → Encryption & unlocking**. The full design, threat model and porting notes are in [docs/encryption-design.md](docs/encryption-design.md).
+
+**Upgrading**: existing entries stay sealed with the server key until each user signs in and sets up unlocking. Their entries are then re-encrypted with their own key. Keep `TIDEMARK_ENCRYPTION_KEY` either way.
 
 ## Security model
 
@@ -140,11 +155,12 @@ Managing passkeys, single sign-on and keys, and exporting data, always require a
 - **Accounts**: each account's entries, passkeys, API keys, sessions and SSO links are scoped to it in every query, and each entry is also encrypted with its user and date as associated data, so rows can't be moved between accounts.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie, stored server-side only as a SHA-256 hash. State-changing requests with a foreign `Origin` are rejected.
 - **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, scoped to read or read & write, and revocable.
-- **Encryption at rest**: each entry and each stored passkey is sealed with XChaCha20-Poly1305 under a master key that never touches the database. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. At startup Tidemark refuses to run with the wrong key.
-- **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, and the issuer and subject ID of a linked single sign-on account. Mood scores, tags, all text and the linked account's email are encrypted.
-- **Threat model**: this protects you if the database file, a backup or a Postgres server leaks. It does not protect against someone who controls the running server *and* the key, because the server has to decrypt data to show it to you and to the MCP tools.
+- **Diary encryption**: each user's entries are sealed with XChaCha20-Poly1305 under that user's own random data key. The data key is stored only wrapped by keys derived from a passkey's PRF output (HKDF), a passphrase (Argon2id, 64 MiB) or a recovery code (160 bits), and is held in memory only while unlocked. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. Wrong passphrases and recovery codes are rate-limited per user. See [docs/encryption-design.md](docs/encryption-design.md).
+- **Server key**: stored passkeys, linked accounts' emails and the single sign-on flow cookie are sealed with the server key from `TIDEMARK_ENCRYPTION_KEY`. At startup Tidemark refuses to run with the wrong key.
+- **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, and the issuer and subject ID of a linked single sign-on account.
+- **Threat model**: a stolen disk, database or backup can't reveal mood scores, tags or any text, even together with the server key. Someone who controls the *running* server while you're unlocked can, because the server has to decrypt entries to show them to you and to the MCP tools. On a small server, use zram or no swap so keys in memory can't be paged to disk; the process already refuses core dumps.
 
-**Back up both** `data/` (or your Postgres database) **and** the key file, separately.
+**Back up** `data/` (or your Postgres database) **and** the server key file, and make sure every user has kept their recovery code.
 
 ## Development
 
@@ -163,6 +179,7 @@ Layout:
 backend/    Rust (axum, sqlx Any: SQLite/Postgres, webauthn-rs, XChaCha20-Poly1305)
   src/auth.rs     passkeys, sessions, sign-in links, API keys
   src/oidc.rs     single sign-on (OpenID Connect)
+  src/vault.rs    per-user data keys: unlock with passkey PRF, passphrase or recovery code
   src/entries.rs  diary CRUD + encryption
   src/stats.rs    insights & streaks
   src/mcp.rs      MCP server (Streamable HTTP, JSON responses)

@@ -1,10 +1,28 @@
-import { Bot, Check, Copy, Download, KeyRound, Link2, LogIn, LogOut, Pencil, Plus, ShieldCheck, Trash2, User as UserIcon } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  Copy,
+  Download,
+  Fingerprint,
+  KeyRound,
+  LifeBuoy,
+  Link2,
+  Lock,
+  LogIn,
+  LogOut,
+  Pencil,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  User as UserIcon,
+} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Modal, Segmented } from '../components/Controls'
-import { api, type ApiKey, type Passkey, type SsoIdentity } from '../lib/api'
+import { api, type ApiKey, type Passkey, type SsoIdentity, type VaultInfo } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { startSso, takeSsoNotice } from '../lib/sso'
-import { registerPasskey } from '../lib/webauthn'
+import { registerPasskey, vaultWithPasskey } from '../lib/webauthn'
+import { PassphraseForm, RecoveryCode } from './Vault'
 
 const when = (t: number | null) =>
   t ? new Date(t * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : 'never'
@@ -78,8 +96,13 @@ export default function Settings() {
   const [keyName, setKeyName] = useState('Claude')
   const [keyScope, setKeyScope] = useState<'read' | 'readwrite'>('read')
   const [renaming, setRenaming] = useState<Passkey | null>(null)
+  const [vault, setVault] = useState<VaultInfo | null>(null)
+  const [settingPassphrase, setSettingPassphrase] = useState(false)
+  const [savingPassphrase, setSavingPassphrase] = useState(false)
+  const [recoveryCode, setRecoveryCode] = useState<string | null>(null)
 
   const load = () => {
+    api.vault().then(setVault).catch(() => null)
     api.passkeys().then(setPasskeys).catch(() => null)
     api.apiKeys().then(setKeys).catch(() => null)
     api.ssoIdentities().then(setIdentities).catch(() => null)
@@ -91,6 +114,28 @@ export default function Settings() {
     setTimeout(() => setMsg(null), 4000)
   }
 
+
+  const unlocksWith = (id: string) => vault?.passkeys.some((p) => p.id === id && p.unlocks) ?? false
+  const hasPassphrase = vault?.unlockers.some((u) => u.kind === 'passphrase') ?? false
+  const unlockMethods = vault?.unlockers.filter((u) => u.kind !== 'recovery').length ?? 0
+
+  /** Make a passkey unlock the diary too. Explains when the passkey can't. */
+  const enrol = (id: string) => attempt(() => vaultWithPasskey(id), 'This passkey now unlocks your diary.')
+
+  const addPasskey = () =>
+    attempt(async () => {
+      const created = await registerPasskey({})
+      if (created.prfEnabled === false) {
+        flash('ok', "Passkey added for signing in. It can't unlock your diary (no PRF support), so keep a passphrase as well.")
+        return
+      }
+      try {
+        await vaultWithPasskey(created.passkey_id)
+        flash('ok', 'Passkey added. It signs you in and unlocks your diary.')
+      } catch (e) {
+        flash('ok', `Passkey added for signing in, but it can't unlock your diary: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    })
 
   const linked = identities.some((i) => i.active)
   const canRemovePasskey = linked || ((status?.passkey_login ?? true) && passkeys.length > 1)
@@ -139,7 +184,7 @@ export default function Settings() {
           <h2 className="row" style={{ gap: 10 }}>
             <KeyRound size={20} /> Passkeys
           </h2>
-          <button className="btn btn-soft btn-sm" onClick={() => attempt(() => registerPasskey({}), 'Passkey added. You can now sign in with it.')}>
+          <button className="btn btn-soft btn-sm" onClick={addPasskey}>
             <Plus size={15} /> Add passkey
           </button>
         </div>
@@ -149,11 +194,23 @@ export default function Settings() {
         {passkeys.map((p) => (
           <div className="list-item" key={p.id}>
             <div className="grow">
-              <strong>{p.name}</strong>
+              <div className="row" style={{ gap: 8 }}>
+                <strong>{p.name}</strong>
+                {unlocksWith(p.id) && (
+                  <span className="badge">
+                    <Lock size={12} /> Unlocks diary
+                  </span>
+                )}
+              </div>
               <div className="subtle">
                 Added {when(p.created_at)} · last used {when(p.last_used_at)}
               </div>
             </div>
+            {vault && !unlocksWith(p.id) && (
+              <button className="btn btn-ghost btn-sm" onClick={() => enrol(p.id)} disabled={vault.state !== 'unlocked'}>
+                Use to unlock
+              </button>
+            )}
             <button className="icon-btn" onClick={() => setRenaming(p)} aria-label={`Rename ${p.name}`}>
               <Pencil size={16} />
             </button>
@@ -161,7 +218,13 @@ export default function Settings() {
               className="icon-btn"
               disabled={!canRemovePasskey}
               title={canRemovePasskey ? 'Remove' : "You can't remove your only way to sign in"}
-              onClick={() => confirm(`Remove passkey "${p.name}"?`) && attempt(() => api.deletePasskey(p.id), 'Passkey removed.')}
+              onClick={() =>
+                confirm(
+                  unlocksWith(p.id)
+                    ? `Remove passkey "${p.name}"? It will no longer sign you in or unlock your diary.`
+                    : `Remove passkey "${p.name}"?`,
+                ) && attempt(() => api.deletePasskey(p.id), 'Passkey removed.')
+              }
               aria-label={`Remove ${p.name}`}
             >
               <Trash2 size={16} />
@@ -169,6 +232,75 @@ export default function Settings() {
           </div>
         ))}
       </section>
+
+      {vault && (
+        <section className="card">
+          <div className="card-head">
+            <h2 className="row" style={{ gap: 10 }}>
+              <ShieldCheck size={20} /> Encryption & unlocking
+            </h2>
+            <button className="btn btn-soft btn-sm" onClick={() => attempt(api.lockVault).then(refresh)}>
+              <Lock size={15} /> Lock now
+            </button>
+          </div>
+          <p className="subtle" style={{ marginBottom: 6 }}>
+            Your diary is encrypted with your own key. It's unlocked now and stays unlocked until the server restarts or you lock it. While it's
+            locked, nothing can read it: not the server's owner, and not your API keys or AI companions.
+          </p>
+          {vault.unlockers.map((u) => (
+            <div className="list-item" key={u.id}>
+              {u.kind === 'prf' ? <Fingerprint size={18} /> : u.kind === 'passphrase' ? <KeyRound size={18} /> : <LifeBuoy size={18} />}
+              <div className="grow">
+                <strong>{u.kind === 'prf' ? (u.name ?? 'Passkey') : u.kind === 'passphrase' ? 'Passphrase' : 'Recovery code'}</strong>
+                <div className="subtle">
+                  {u.kind === 'recovery' ? 'Created' : 'Added'} {when(u.created_at)} · last used {when(u.last_used_at)}
+                </div>
+              </div>
+              {u.kind === 'recovery' ? (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  onClick={() =>
+                    confirm('Make a new recovery code? The old one stops working.') &&
+                    attempt(async () => setRecoveryCode((await api.newRecoveryCode()).recovery_code))
+                  }
+                >
+                  New code
+                </button>
+              ) : (
+                <>
+                  {u.kind === 'passphrase' && (
+                    <button className="btn btn-ghost btn-sm" onClick={() => setSettingPassphrase(true)}>
+                      Change
+                    </button>
+                  )}
+                  <button
+                    className="icon-btn"
+                    disabled={unlockMethods <= 1}
+                    title={unlockMethods <= 1 ? 'Add another passkey or passphrase first' : 'Remove'}
+                    aria-label="Remove"
+                    onClick={() =>
+                      confirm(
+                        u.kind === 'prf'
+                          ? `Stop using "${u.name ?? 'this passkey'}" to unlock your diary? It can still sign you in.`
+                          : 'Remove your passphrase?',
+                      ) && attempt(() => api.removeUnlocker(u.id), 'Removed.')
+                    }
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </>
+              )}
+            </div>
+          ))}
+          {!hasPassphrase && (
+            <div className="row wrap" style={{ marginTop: 10 }}>
+              <button className="btn btn-soft btn-sm" onClick={() => setSettingPassphrase(true)}>
+                <KeyRound size={15} /> Add a passphrase
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       {(sso || identities.length > 0) && (
         <section className="card">
@@ -184,7 +316,7 @@ export default function Settings() {
           </div>
           <p className="subtle" style={{ marginBottom: 6 }}>
             {sso
-              ? `Sign in with your ${sso.provider_name} account. Only an account linked here can sign in; your diary stays encrypted with the same server key either way.`
+              ? `Sign in with your ${sso.provider_name} account. Only an account linked here can sign in. Signing in never unlocks your diary by itself.`
               : 'Single sign-on is turned off on this server, so these links do nothing right now.'}
           </p>
           {identities.length === 0 ? (
@@ -259,8 +391,8 @@ export default function Settings() {
           <ShieldCheck size={20} /> Privacy & data
         </h2>
         <p className="subtle">
-          Every entry is encrypted with XChaCha20-Poly1305 before it reaches the database, using a key that lives outside the database, whichever
-          way you sign in. There's no password to leak.
+          Every entry is encrypted with XChaCha20-Poly1305 under your own key before it reaches the database. That key is stored only in
+          wrapped form, so a stolen disk or backup can't be read without your passkey, passphrase or recovery code.
         </p>
         <div className="row wrap">
           <a className="btn btn-soft" href={api.exportUrl} download="tidemark-export.json">
@@ -334,6 +466,35 @@ export default function Settings() {
                 Done
               </button>
             </div>
+          </div>
+        </Modal>
+      )}
+
+      {settingPassphrase && vault && (
+        <Modal onClose={() => setSettingPassphrase(false)}>
+          <div className="stack">
+            <h2>{hasPassphrase ? 'Change passphrase' : 'Add a passphrase'}</h2>
+            <p className="muted">It unlocks your diary on any browser, even where passkeys can't.</p>
+            <PassphraseForm
+              minChars={vault.min_passphrase_chars}
+              submitLabel={hasPassphrase ? 'Change passphrase' : 'Add passphrase'}
+              busy={savingPassphrase}
+              onSubmit={async (p) => {
+                setSavingPassphrase(true)
+                await attempt(() => api.setPassphrase(p), hasPassphrase ? 'Passphrase changed.' : 'Passphrase added.')
+                setSavingPassphrase(false)
+                setSettingPassphrase(false)
+              }}
+            />
+          </div>
+        </Modal>
+      )}
+
+      {recoveryCode && (
+        <Modal onClose={() => undefined}>
+          <div className="stack">
+            <h2>Your new recovery code</h2>
+            <RecoveryCode code={recoveryCode} onDone={() => setRecoveryCode(null)} doneLabel="Done" />
           </div>
         </Modal>
       )}

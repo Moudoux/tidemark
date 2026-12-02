@@ -1569,3 +1569,123 @@ input[type='range'].range.unset::-moz-range-thumb {
     gap: 8px;
   }
 }
+
+/* ---------- diary encryption: setup and unlock ---------- */
+
+.vault-card {
+  max-width: 460px;
+}
+
+.vault-card h1 {
+  margin-bottom: 8px;
+}
+
+.vault-icon {
+  width: 44px;
+  height: 44px;
+  margin: 0 auto 18px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.method {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 16px;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    border-color 0.15s,
+    background 0.15s;
+}
+
+.method:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.method:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.method > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-2);
+}
+
+.method strong {
+  display: block;
+  font-weight: 600;
+}
+
+.method .subtle {
+  display: block;
+  margin-top: 2px;
+}
+
+.recovery-code {
+  font-family: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, monospace;
+  font-size: 1.05rem;
+  letter-spacing: 0.04em;
+  line-height: 1.7;
+  text-align: center;
+  word-spacing: 0.1em;
+  padding: 14px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.check-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  text-align: left;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.check-row input {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.link-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 0.88rem;
+  color: var(--text-2);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  color: var(--text);
+}
+
+.vault-foot {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-top: 22px;
+}

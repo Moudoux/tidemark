@@ -207,8 +207,8 @@ async fn spawn_mock() -> Mock {
 // Tidemark under test
 // ---------------------------------------------------------------------------
 
-struct Harness {
-    state: AppState,
+pub(crate) struct Harness {
+    pub(crate) state: AppState,
     mock: Mock,
     _dir: TempDir,
 }
@@ -269,6 +269,7 @@ async fn harness_custom(
     let state = AppState {
         db,
         cipher: Cipher::from_key(&[7u8; 32]).unwrap(),
+        keyring: crate::vault::Keyring::default(),
         webauthn: Arc::new(auth::build_webauthn(&cfg).unwrap()),
         ceremonies: auth::Ceremonies::default(),
         config: Arc::new(cfg),
@@ -281,14 +282,14 @@ async fn harness_custom(
     }
 }
 
-async fn harness() -> Harness {
+pub(crate) async fn harness() -> Harness {
     harness_with(None, true).await
 }
 
-struct Reply {
-    status: StatusCode,
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
     headers: HeaderMap,
-    body: Value,
+    pub(crate) body: Value,
 }
 
 impl Reply {
@@ -317,7 +318,7 @@ impl Reply {
 }
 
 impl Harness {
-    async fn send(&self, req: Request<Body>) -> Reply {
+    pub(crate) async fn send(&self, req: Request<Body>) -> Reply {
         let res = crate::router(self.state.clone())
             .oneshot(req)
             .await
@@ -333,7 +334,7 @@ impl Harness {
         }
     }
 
-    async fn post(&self, path: &str, body: Value, cookie: Option<&str>) -> Reply {
+    pub(crate) async fn post(&self, path: &str, body: Value, cookie: Option<&str>) -> Reply {
         let mut req = Request::post(path)
             .header(header::ORIGIN, ORIGIN)
             .header(header::CONTENT_TYPE, "application/json");
@@ -344,7 +345,7 @@ impl Harness {
             .await
     }
 
-    async fn get(&self, path: &str, cookie: Option<&str>) -> Reply {
+    pub(crate) async fn get(&self, path: &str, cookie: Option<&str>) -> Reply {
         let mut req = Request::get(path);
         if let Some(c) = cookie {
             req = req.header(header::COOKIE, c);
@@ -432,7 +433,7 @@ impl Harness {
         self.callback(&flow, &code, &state).await
     }
 
-    async fn make_user(&self, username: &str) -> String {
+    pub(crate) async fn make_user(&self, username: &str) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         self.state
             .db
@@ -442,7 +443,20 @@ impl Harness {
         id
     }
 
-    async fn session_for(&self, user_id: &str) -> String {
+    /// Set up the session's diary encryption with a passphrase; returns the recovery code.
+    pub(crate) async fn setup_vault(&self, session: &str) -> String {
+        let r = self
+            .post(
+                "/api/vault/passphrase",
+                json!({ "passphrase": TEST_PASSPHRASE }),
+                Some(session),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        r.body["recovery_code"].as_str().unwrap().to_string()
+    }
+
+    pub(crate) async fn session_for(&self, user_id: &str) -> String {
         let token = random_token(32);
         self.state
             .db
@@ -453,7 +467,9 @@ impl Harness {
     }
 }
 
-fn session_cookie(r: &Reply) -> Option<String> {
+pub(crate) const TEST_PASSPHRASE: &str = "correct horse battery staple";
+
+pub(crate) fn session_cookie(r: &Reply) -> Option<String> {
     let set = r.set_cookie(auth::SESSION_COOKIE)?;
     assert!(set.contains("SameSite=Strict"), "{set}");
     assert!(set.contains("HttpOnly"), "{set}");
@@ -625,7 +641,13 @@ async fn linking_then_signing_in_keeps_the_diary() {
     assert_eq!(status.body["user"]["id"], owner.as_str());
     assert_eq!(status.body["sso"]["provider_name"], "Pocket ID");
 
-    // ...and sees the old entry, decrypted with the same server key.
+    // The old entry waits for the user to set up their own key...
+    let got = h.get("/api/entries/2026-11-01", Some(&sso_session)).await;
+    assert_eq!(got.status, StatusCode::LOCKED);
+    assert_eq!(got.body["code"], "vault_setup_required");
+    assert_eq!(status.body["vault"], "setup");
+    h.setup_vault(&sso_session).await;
+    // ...and is moved to it, readable as before.
     let got = h.get("/api/entries/2026-11-01", Some(&sso_session)).await;
     assert_eq!(got.status, StatusCode::OK, "{:?}", got.body);
     assert_eq!(got.body["journal"], "a quiet day");
@@ -942,6 +964,7 @@ async fn auto_register_creates_a_separate_empty_account() {
     assert_ne!(id, owner);
     assert_eq!(username, "bob");
     assert_eq!(h.state.db.count_users().await.unwrap(), 2);
+    h.setup_vault(&session).await;
 
     // Their own, empty diary.
     let list = h
@@ -1020,6 +1043,7 @@ async fn no_takeover_through_a_matching_email_or_username() {
         who("owner-sub", Some("alex"), "alex@example.com"),
     )
     .await;
+    h.setup_vault(&owner_session).await;
     let req = Request::put("/api/entries/2026-11-01")
         .header(header::ORIGIN, ORIGIN)
         .header(header::COOKIE, &owner_session)
@@ -1042,6 +1066,7 @@ async fn no_takeover_through_a_matching_email_or_username() {
     let (id, username) = username_of(&h, &session).await;
     assert_ne!(id, owner);
     assert_eq!(username, "alex-2");
+    h.setup_vault(&session).await;
     assert_eq!(
         h.get("/api/entries/2026-11-01", Some(&session))
             .await
@@ -1145,7 +1170,12 @@ async fn allowed_groups_gate_every_sign_in() {
 // Isolation between users
 // ---------------------------------------------------------------------------
 
-async fn put_entry(h: &Harness, auth: (&str, &str), day: &str, journal: &str) -> StatusCode {
+pub(crate) async fn put_entry(
+    h: &Harness,
+    auth: (&str, &str),
+    day: &str,
+    journal: &str,
+) -> StatusCode {
     let req = Request::put(format!("/api/entries/{day}"))
         .header(header::ORIGIN, ORIGIN)
         .header(auth.0, auth.1)
@@ -1157,7 +1187,7 @@ async fn put_entry(h: &Harness, auth: (&str, &str), day: &str, journal: &str) ->
     h.send(req).await.status
 }
 
-async fn delete(h: &Harness, auth: (&str, &str), path: &str) -> StatusCode {
+pub(crate) async fn delete(h: &Harness, auth: (&str, &str), path: &str) -> StatusCode {
     let req = Request::delete(path)
         .header(header::ORIGIN, ORIGIN)
         .header(auth.0, auth.1)
@@ -1166,7 +1196,7 @@ async fn delete(h: &Harness, auth: (&str, &str), path: &str) -> StatusCode {
     h.send(req).await.status
 }
 
-async fn get_with(h: &Harness, auth: (&str, &str), path: &str) -> Reply {
+pub(crate) async fn get_with(h: &Harness, auth: (&str, &str), path: &str) -> Reply {
     h.send(
         Request::get(path)
             .header(auth.0, auth.1)
@@ -1176,7 +1206,7 @@ async fn get_with(h: &Harness, auth: (&str, &str), path: &str) -> Reply {
     .await
 }
 
-async fn mcp(h: &Harness, bearer: &str, name: &str, args: Value) -> String {
+pub(crate) async fn mcp(h: &Harness, bearer: &str, name: &str, args: Value) -> String {
     let req = Request::post("/mcp")
         .header(header::AUTHORIZATION, bearer)
         .header(header::CONTENT_TYPE, "application/json")
@@ -1197,6 +1227,8 @@ async fn users_are_isolated_over_rest() {
     let b = h.make_user("b").await;
     let sa = h.session_for(&a).await;
     let sb = h.session_for(&b).await;
+    h.setup_vault(&sa).await;
+    h.setup_vault(&sb).await;
     let ca = (header::COOKIE.as_str(), sa.as_str());
     let cb = (header::COOKIE.as_str(), sb.as_str());
 
@@ -1339,7 +1371,7 @@ async fn users_are_isolated_over_rest() {
     assert_eq!(get_with(&h, cb, "/api/days").await.status, StatusCode::OK);
 }
 
-async fn rw_key(h: &Harness, session: &str) -> String {
+pub(crate) async fn rw_key(h: &Harness, session: &str) -> String {
     let r = h
         .post(
             "/api/keys",
@@ -1357,6 +1389,8 @@ async fn users_are_isolated_over_api_keys_and_mcp() {
     let b = h.make_user("b").await;
     let sa = h.session_for(&a).await;
     let sb = h.session_for(&b).await;
+    h.setup_vault(&sa).await;
+    h.setup_vault(&sb).await;
     let ca = (header::COOKIE.as_str(), sa.as_str());
     let cb = (header::COOKIE.as_str(), sb.as_str());
     let today = chrono::Local::now().date_naive().to_string();

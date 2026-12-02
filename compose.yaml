@@ -3,10 +3,12 @@
 # 1. Create the encryption key (once!) and keep a backup somewhere safe:
 #      mkdir -p secrets && docker run --rm -v "$PWD/secrets:/out" --user "$(id -u):$(id -g)" \
 #        ghcr.io/moudoux/tidemark:latest gen-key /out/tidemark.key
-#    Without this key your diary cannot be decrypted — not even by you.
+#    It seals metadata and entries from before per-user keys. Each user's diary
+#    also has its own key, unlocked with their passkey, passphrase or recovery code.
 # 2. Set TIDEMARK_RP_ORIGIN to the exact URL you open in the browser (passkeys
 #    are bound to it). Passkeys require HTTPS, except on http://localhost.
 # 3. mkdir -p data && docker compose up -d, then open the URL and create your passkey.
+#    After a restart, each user signs in once to unlock their diary.
 #
 # Optional single sign-on: uncomment the TIDEMARK_OIDC_* lines and register
 # https://mood.example.com/api/auth/oidc/callback as the client's callback URL.

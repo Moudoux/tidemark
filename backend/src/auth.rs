@@ -42,13 +42,19 @@ pub enum Ceremony {
         state: PasskeyRegistration,
     },
     Login(DiscoverableAuthentication),
+    /// Enrolling or unlocking with a passkey's PRF output (see `vault.rs`).
+    Vault {
+        user_id: String,
+        purpose: crate::vault::PasskeyPurpose,
+        state: PasskeyAuthentication,
+    },
 }
 
 #[derive(Clone, Default)]
 pub struct Ceremonies(Arc<Mutex<HashMap<String, (Instant, Ceremony)>>>);
 
 impl Ceremonies {
-    async fn put(&self, c: Ceremony) -> String {
+    pub(crate) async fn put(&self, c: Ceremony) -> String {
         let id = crypto::random_token(24);
         let mut map = self.0.lock().await;
         map.retain(|_, (t, _)| t.elapsed() < CEREMONY_TTL);
@@ -60,7 +66,7 @@ impl Ceremonies {
         id
     }
 
-    async fn take(&self, id: &str) -> Option<Ceremony> {
+    pub(crate) async fn take(&self, id: &str) -> Option<Ceremony> {
         let mut map = self.0.lock().await;
         match map.remove(id) {
             Some((t, c)) if t.elapsed() < CEREMONY_TTL => Some(c),
@@ -293,6 +299,8 @@ pub struct Status {
     sso: Option<Value>,
     authenticated: bool,
     user: Option<User>,
+    /// Whether the signed-in user's diary is unlocked (see `vault.rs`).
+    vault: Option<crate::vault::VaultState>,
 }
 
 pub async fn status(
@@ -304,7 +312,12 @@ pub async fn status(
         Some(a) if a.via == Via::Session => state.db.get_user(&a.user_id).await?,
         _ => None,
     };
+    let vault = match &user {
+        Some(u) => Some(crate::vault::vault_state(&state, &u.id).await?),
+        None => None,
+    };
     Ok(Json(Status {
+        vault,
         setup_required: users == 0,
         setup_token_required: users == 0 && state.config.setup_token.is_some(),
         passkey_login: state.config.passkey_login,
@@ -484,6 +497,9 @@ pub async fn register_start(
         sel["residentKey"] = json!("required");
         sel["requireResidentKey"] = json!(true);
     }
+    // Ask for the PRF extension: security keys only enable hmac-secret on a
+    // credential when asked at creation, and the vault needs it to unlock.
+    options["publicKey"]["extensions"]["prf"] = json!({});
 
     let challenge_id = state
         .ceremonies
@@ -568,7 +584,10 @@ pub async fn register_finish(
     } else {
         jar
     };
-    Ok((jar, Json(json!({ "ok": true, "user": user }))))
+    Ok((
+        jar,
+        Json(json!({ "ok": true, "user": user, "passkey_id": cred_id })),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -630,15 +649,7 @@ pub async fn login_finish(
             denied()
         })?;
 
-    let updated = match passkey.update_credential(&result) {
-        Some(true) => Some(
-            state
-                .cipher
-                .encrypt_json(&passkey_aad(&cred_id), &passkey)?,
-        ),
-        _ => None,
-    };
-    state.db.update_passkey_data(&cred_id, updated).await?;
+    save_passkey_use(&state, &cred_id, &mut passkey, &result).await?;
 
     let jar = start_session(&state, jar, &row.user_id).await?;
     let user = state.db.get_user(&row.user_id).await?;
@@ -649,6 +660,38 @@ pub async fn login_finish(
 // Passkey management
 // ---------------------------------------------------------------------------
 
+/// Store the passkey's new counter/backup state after a successful assertion.
+async fn save_passkey_use(
+    state: &AppState,
+    cred_id: &str,
+    passkey: &mut Passkey,
+    result: &AuthenticationResult,
+) -> AppResult<()> {
+    let updated = match passkey.update_credential(result) {
+        Some(true) => Some(state.cipher.encrypt_json(&passkey_aad(cred_id), passkey)?),
+        _ => None,
+    };
+    state.db.update_passkey_data(cred_id, updated).await?;
+    Ok(())
+}
+
+/// `save_passkey_use` for a ceremony that didn't load the passkey itself.
+pub(crate) async fn record_passkey_use(
+    state: &AppState,
+    cred_id: &str,
+    result: &AuthenticationResult,
+) -> AppResult<()> {
+    let row = state
+        .db
+        .get_passkey(cred_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let mut passkey: Passkey = state
+        .cipher
+        .decrypt_json(&passkey_aad(cred_id), &row.data)?;
+    save_passkey_use(state, cred_id, &mut passkey, result).await
+}
+
 fn passkey_aad(cred_id: &str) -> String {
     format!("passkey:{cred_id}")
 }
@@ -657,7 +700,7 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-async fn decrypt_user_passkeys(
+pub(crate) async fn decrypt_user_passkeys(
     state: &AppState,
     user_id: &str,
 ) -> AppResult<Vec<(db::PasskeyRow, Passkey)>> {
@@ -726,6 +769,7 @@ pub async fn delete_passkey(
             "You can't remove your only way to sign in — you'd be locked out.".into(),
         ));
     }
+    crate::vault::check_passkey_removal(&state, &auth.user_id, &id).await?;
     if !state.db.delete_passkey(&auth.user_id, &id).await? {
         return Err(AppError::NotFound);
     }

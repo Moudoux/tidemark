@@ -32,7 +32,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       setStatus(await api.status())
     } catch {
-      setStatus({ setup_required: false, setup_token_required: false, passkey_login: true, sso: null, authenticated: false, user: null })
+      setStatus({ setup_required: false, setup_token_required: false, passkey_login: true, sso: null, authenticated: false, user: null, vault: null })
     }
   }, [])
 
@@ -43,7 +43,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
     const onUnauth = () => refresh()
     window.addEventListener('tidemark:unauthorized', onUnauth)
-    return () => window.removeEventListener('tidemark:unauthorized', onUnauth)
+    window.addEventListener('tidemark:vault', onUnauth)
+    return () => {
+      window.removeEventListener('tidemark:unauthorized', onUnauth)
+      window.removeEventListener('tidemark:vault', onUnauth)
+    }
   }, [refresh])
 
   const setUser = (u: User) => setStatus((s) => (s ? { ...s, user: u } : s))

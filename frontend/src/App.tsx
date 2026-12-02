@@ -8,6 +8,7 @@ import Insights from './pages/Insights'
 import Journal from './pages/Journal'
 import Login from './pages/Login'
 import Settings from './pages/Settings'
+import Vault from './pages/Vault'
 import Wizard from './pages/Wizard'
 
 function Gate() {
@@ -20,6 +21,8 @@ function Gate() {
     )
   }
   if (!status.authenticated) return <Login />
+  // Signed in, but the diary key isn't in memory: set it up, or unlock it.
+  if (status.vault && status.vault !== 'unlocked') return <Vault />
   return (
     <Routes>
       <Route path="/checkin" element={<Wizard />} />

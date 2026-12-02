@@ -5,6 +5,8 @@ use axum::{
 };
 use serde_json::json;
 
+use crate::vault::VaultState;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("not found")]
@@ -17,6 +19,15 @@ pub enum AppError {
     BadRequest(String),
     #[error("{0}")]
     Conflict(String),
+    /// The user's diary key isn't in memory (or they have none yet).
+    #[error("{}", if *.0 == VaultState::Setup {
+        "Set up encryption for your diary first: sign in to Tidemark in a browser."
+    } else {
+        "Your diary is locked. Sign in to Tidemark in a browser to unlock it."
+    })]
+    Locked(VaultState),
+    #[error("{0}")]
+    TooManyRequests(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -43,6 +54,8 @@ impl IntoResponse for AppError {
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::Locked(_) => StatusCode::LOCKED,
+            AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -53,7 +66,14 @@ impl IntoResponse for AppError {
             AppError::Internal(_) => "Something went wrong on our side.".to_string(),
             other => other.to_string(),
         };
-        let mut res = (status, Json(json!({ "error": message }))).into_response();
+        let body = match &self {
+            AppError::Locked(VaultState::Setup) => {
+                json!({ "error": message, "code": "vault_setup_required" })
+            }
+            AppError::Locked(_) => json!({ "error": message, "code": "vault_locked" }),
+            _ => json!({ "error": message }),
+        };
+        let mut res = (status, Json(body)).into_response();
         if status == StatusCode::UNAUTHORIZED {
             res.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());

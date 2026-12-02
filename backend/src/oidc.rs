@@ -8,8 +8,9 @@
 //! An identity is keyed by (issuer, `sub`) and only signs in to the account it
 //! was explicitly linked to: from Settings while signed in, or by first-run
 //! setup creating the owner. Unlinked identities get an error and no session.
-//! Sign-in method has nothing to do with encryption: entries are sealed with the
-//! server key either way.
+//! Signing in never unlocks anything: entries are sealed with the user's own
+//! data key, which only a passkey (PRF), passphrase or recovery code opens
+//! (`vault.rs`).
 
 use std::{
     fs,

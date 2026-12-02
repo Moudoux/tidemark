@@ -10,13 +10,16 @@
 use std::{fs, io::Write, path::Path};
 
 use anyhow::{Context, Result, anyhow, bail};
+use argon2::Argon2;
 use base64::Engine;
 use chacha20poly1305::{
     AeadCore, XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, OsRng, Payload},
 };
+use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 const VERSION: u8 = 1;
 const NONCE_LEN: usize = 24;
@@ -106,6 +109,145 @@ impl Cipher {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Key derivation for per-user data keys (see docs/encryption-design.md)
+// ---------------------------------------------------------------------------
+
+/// `N` random bytes from the OS, wiped when dropped.
+pub fn random_secret<const N: usize>() -> Zeroizing<[u8; N]> {
+    let mut buf = Zeroizing::new([0u8; N]);
+    rand::rngs::OsRng.fill_bytes(buf.as_mut());
+    buf
+}
+
+/// HKDF-SHA256 to a 32-byte key-encryption key.
+pub fn hkdf_key(ikm: &[u8], salt: &[u8], info: &str) -> Zeroizing<[u8; 32]> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(salt), ikm)
+        .expand(info.as_bytes(), out.as_mut())
+        .expect("32 bytes is a valid HKDF output length");
+    out
+}
+
+/// Argon2id parameters, stored next to each passphrase unlocker as `m=…,t=…,p=…`
+/// so they can be raised later without breaking existing unlockers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfParams {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+}
+
+impl KdfParams {
+    /// 64 MiB, 3 passes: about a second on a Raspberry Pi 4. Tests use a cheap
+    /// setting so the suite stays fast in debug builds.
+    pub const DEFAULT: KdfParams = if cfg!(test) {
+        KdfParams {
+            m_kib: 256,
+            t: 1,
+            p: 1,
+        }
+    } else {
+        KdfParams {
+            m_kib: 64 * 1024,
+            t: 3,
+            p: 1,
+        }
+    };
+
+    pub fn encode(&self) -> String {
+        format!("m={},t={},p={}", self.m_kib, self.t, self.p)
+    }
+
+    pub fn decode(s: &str) -> Result<Self> {
+        let mut p = KdfParams {
+            m_kib: 0,
+            t: 0,
+            p: 0,
+        };
+        for part in s.split(',') {
+            let (k, v) = part
+                .split_once('=')
+                .ok_or_else(|| anyhow!("bad KDF params"))?;
+            let v: u32 = v.parse()?;
+            match k {
+                "m" => p.m_kib = v,
+                "t" => p.t = v,
+                "p" => p.p = v,
+                _ => bail!("unknown KDF param {k}"),
+            }
+        }
+        if p.m_kib == 0 || p.t == 0 || p.p == 0 {
+            bail!("incomplete KDF params");
+        }
+        Ok(p)
+    }
+}
+
+/// Argon2id of a passphrase. Slow on purpose: call it from a blocking thread.
+pub fn argon2id(passphrase: &[u8], salt: &[u8], params: KdfParams) -> Result<Zeroizing<[u8; 32]>> {
+    let argon = Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        argon2::Params::new(params.m_kib, params.t, params.p, Some(32))
+            .map_err(|e| anyhow!("argon2 params: {e}"))?,
+    );
+    let mut out = Zeroizing::new([0u8; 32]);
+    argon
+        .hash_password_into(passphrase, salt, out.as_mut())
+        .map_err(|e| anyhow!("argon2: {e}"))?;
+    Ok(out)
+}
+
+/// Crockford base32 (no padding), used for recovery codes.
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// 20 bytes → 32 characters in groups of four: `XXXX-XXXX-…`.
+pub fn encode_recovery_code(bytes: &[u8; 20]) -> String {
+    let mut chars = String::with_capacity(39);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in bytes {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            if !chars.is_empty() && chars.len() % 5 == 4 {
+                chars.push('-');
+            }
+            chars.push(CROCKFORD[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    chars
+}
+
+/// Parse a recovery code, ignoring case, dashes and spaces and accepting the
+/// usual look-alikes (O→0, I/L→1). `None` if it isn't 32 valid characters.
+pub fn decode_recovery_code(code: &str) -> Option<Zeroizing<[u8; 20]>> {
+    let mut out = Zeroizing::new([0u8; 20]);
+    let (mut acc, mut bits, mut n, mut i) = (0u32, 0u32, 0usize, 0usize);
+    for c in code.chars() {
+        let c = match c.to_ascii_uppercase() {
+            '-' | ' ' => continue,
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        };
+        let v = CROCKFORD.iter().position(|&x| x as char == c)? as u32;
+        n += 1;
+        if n > 32 {
+            return None;
+        }
+        acc = ((acc << 5) | v) & 0xFFFF;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out[i] = (acc >> bits) as u8;
+            i += 1;
+        }
+    }
+    (n == 32).then_some(out)
+}
+
 /// A random, URL-safe token with `bytes` bytes of entropy.
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
@@ -171,6 +313,44 @@ mod tests {
         assert!(c.decrypt("entry:a:2026-01-02", &sealed).is_err());
         let other = Cipher::from_key(&[8u8; 32]).unwrap();
         assert!(other.decrypt("entry:a:2026-01-01", &sealed).is_err());
+    }
+
+    #[test]
+    fn recovery_codes_roundtrip() {
+        let bytes = [0xA5u8; 20];
+        let code = encode_recovery_code(&bytes);
+        assert_eq!(code.len(), 39);
+        assert_eq!(code.matches('-').count(), 7);
+        assert_eq!(*decode_recovery_code(&code).unwrap(), bytes);
+        // Case, spacing and look-alikes don't matter.
+        let sloppy = code.to_lowercase().replace('-', " ").replace('0', "o");
+        assert_eq!(*decode_recovery_code(&sloppy).unwrap(), bytes);
+        let random = random_secret::<20>();
+        assert_eq!(
+            *decode_recovery_code(&encode_recovery_code(&random)).unwrap(),
+            *random
+        );
+        assert!(decode_recovery_code(&code[..30]).is_none());
+        assert!(decode_recovery_code(&format!("{code}A")).is_none());
+        assert!(decode_recovery_code("UUUU").is_none());
+    }
+
+    #[test]
+    fn kdf_params_and_derivation() {
+        let p = KdfParams::DEFAULT;
+        assert_eq!(KdfParams::decode(&p.encode()).unwrap(), p);
+        assert!(KdfParams::decode("m=1,t=1").is_err());
+        let cheap = KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        };
+        let a = argon2id(b"correct horse", b"saltsaltsaltsalt", cheap).unwrap();
+        let b = argon2id(b"correct horse", b"saltsaltsaltsalt", cheap).unwrap();
+        let c = argon2id(b"correct horsf", b"saltsaltsaltsalt", cheap).unwrap();
+        assert_eq!(*a, *b);
+        assert_ne!(*a, *c);
+        assert_ne!(*hkdf_key(&*a, b"s", "x"), *hkdf_key(&*a, b"s", "y"));
     }
 
     #[test]

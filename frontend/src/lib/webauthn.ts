@@ -29,11 +29,26 @@ function toCreationOptions(o: any): PublicKeyCredentialCreationOptions {
   }
 }
 
+// PRF inputs arrive base64url-encoded; the browser wants buffers. Keys of
+// `evalByCredential` stay base64url credential ids, as the spec says.
+function toPrfInputs(prf: any): any {
+  if (!prf) return prf
+  const values = (v: any) => ({ first: b64urlToBuf(v.first), ...(v.second ? { second: b64urlToBuf(v.second) } : {}) })
+  return {
+    ...(prf.eval ? { eval: values(prf.eval) } : {}),
+    ...(prf.evalByCredential
+      ? { evalByCredential: Object.fromEntries(Object.entries(prf.evalByCredential).map(([k, v]) => [k, values(v)])) }
+      : {}),
+  }
+}
+
 function toRequestOptions(o: any): PublicKeyCredentialRequestOptions {
+  const extensions = o.extensions?.prf ? { ...o.extensions, prf: toPrfInputs(o.extensions.prf) } : o.extensions
   return {
     ...o,
     challenge: b64urlToBuf(o.challenge),
     allowCredentials: (o.allowCredentials ?? []).map((c: any) => ({ ...c, id: b64urlToBuf(c.id) })),
+    ...(extensions ? { extensions } : {}),
   }
 }
 
@@ -66,18 +81,68 @@ export async function registerPasskey(opts: {
     throw friendly(e)
   }
   const r = cred.response as AuthenticatorAttestationResponse
+  const results: any = cred.getClientExtensionResults?.() ?? {}
   const credential = {
     id: cred.id,
     rawId: bufToB64url(cred.rawId),
     type: cred.type,
-    extensions: cred.getClientExtensionResults?.() ?? {},
+    // The server doesn't need the PRF result here; keep the credential plain.
+    extensions: {},
     response: {
       attestationObject: bufToB64url(r.attestationObject),
       clientDataJSON: bufToB64url(r.clientDataJSON),
       transports: r.getTransports?.() ?? undefined,
     },
   }
-  return api.registerFinish({ challenge_id, credential, name: opts.name ?? guessDeviceName() })
+  const done = await api.registerFinish({ challenge_id, credential, name: opts.name ?? guessDeviceName() })
+  /** `false` when the authenticator said no to PRF; `undefined` if the browser didn't say. */
+  const prfEnabled: boolean | undefined = results.prf?.enabled
+  return { ...done, prfEnabled }
+}
+
+/**
+ * Enrol a passkey as a way to unlock the diary (`passkeyId`), or unlock with
+ * any passkey that can (no `passkeyId`). Uses the WebAuthn PRF extension: the
+ * passkey derives a secret that only it can produce, see docs/encryption-design.md.
+ */
+export async function vaultWithPasskey(passkeyId?: string) {
+  const { challenge_id, options } = await api.vaultPasskeyStart(passkeyId)
+  let cred: PublicKeyCredential
+  try {
+    cred = (await navigator.credentials.get({
+      publicKey: toRequestOptions((options as any).publicKey),
+    })) as PublicKeyCredential
+  } catch (e) {
+    throw friendly(e)
+  }
+  const r = cred.response as AuthenticatorAssertionResponse
+  const results: any = cred.getClientExtensionResults?.() ?? {}
+  // Browsers return an ArrayBuffer; `new Uint8Array` in bufToB64url also copes with a view.
+  const prf = bufToB64url(results.prf?.results?.first)
+  const credential = {
+    id: cred.id,
+    rawId: bufToB64url(cred.rawId),
+    type: cred.type,
+    extensions: {},
+    response: {
+      authenticatorData: bufToB64url(r.authenticatorData),
+      clientDataJSON: bufToB64url(r.clientDataJSON),
+      signature: bufToB64url(r.signature),
+      userHandle: bufToB64url(r.userHandle),
+    },
+  }
+  return api.vaultPasskeyFinish({ challenge_id, credential, prf })
+}
+
+/** Create a new passkey and, if it supports PRF, make it unlock the diary too. */
+export async function addUnlockPasskey(opts: { name?: string } = {}) {
+  const created = await registerPasskey(opts)
+  if (created.prfEnabled === false) {
+    throw new Error(
+      "The passkey was added for signing in, but it can't unlock your diary (it doesn't support the PRF extension). Use a passphrase instead, or try another browser or security key.",
+    )
+  }
+  return vaultWithPasskey(created.passkey_id)
 }
 
 export async function loginWithPasskey() {
