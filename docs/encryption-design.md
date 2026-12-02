@@ -247,6 +247,60 @@ the DEK is what protects the data.
 - **Backups**: back up the database as before. A backup is now safe to store
   anywhere, as long as users keep their recovery codes.
 
+## Running in a container
+
+A container can't keep its memory away from the host. Root on the host, or the
+user who runs rootless Docker, can always read it. What a container *can* do is
+keep the keys off disk and give a compromised app as little as possible. These
+Docker Compose settings were tested together under rootless Docker on cgroup v2
+(Tidemark's [compose.yaml](../compose.yaml) uses them):
+
+```yaml
+services:
+  app:
+    # No swap: with memswap_limit equal to mem_limit the container gets zero
+    # swap, so unlocked keys are never paged out to the disk this design
+    # protects. Leave room for Argon2 (64 MiB per run, one at a time).
+    mem_limit: 256m
+    memswap_limit: 256m
+    # No core dumps, as a second layer behind PR_SET_DUMPABLE in the app.
+    ulimits:
+      core: 0
+    # A compromised app can't change its own files, gain capabilities or
+    # escalate through setuid binaries, and can't fork-bomb the host.
+    read_only: true        # write only to mounted volumes (or a tmpfs)
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    # Run as an unprivileged user that can read the server key file.
+    user: "${UID:-1000}:${GID:-1000}"
+```
+
+Check that the settings actually apply:
+
+- **Swap limits need cgroup v2 with memory and swap accounting.** If
+  `docker info` warns `No swap limit support` (common on Raspberry Pi kernels,
+  where the memory controller may be off by default), `memswap_limit` is
+  silently ignored. Then turn off swap on the host, or use zram (compressed
+  RAM, never on disk). On a single-purpose host, do that anyway.
+- **Confirm on the running container** from the host:
+  `P=$(docker inspect -f '{{.State.Pid}}' <container>)`, then read
+  `/sys/fs/cgroup$(sed 's/^0:://' /proc/$P/cgroup)/memory.swap.max` (should
+  be `0`), and check `CapEff` (all zeros) and `NoNewPrivs` (`1`) in
+  `/proc/$P/status` and the core size in `/proc/$P/limits`.
+- **`mem_limit` is a hard cap.** If the container runs out of memory, the
+  kernel kills it, which locks every user (they unlock again after the
+  restart). Size it with headroom for concurrent Argon2 runs.
+- **Don't** use `mlockall` in the app as a substitute for no swap: rootless
+  containers have a small `RLIMIT_MEMLOCK`, and `MCL_FUTURE` then makes later
+  allocations fail. Disabling swap is simpler and covers the whole process.
+- **Restart policy** (`restart: unless-stopped`) brings the app back after a
+  crash or reboot, locked. That's the intended behaviour, but tell users that
+  a restart means unlocking again.
+- **Health checks** must use an endpoint that works while users are locked
+  (Tidemark's `/api/health` doesn't touch any user's data).
+
 ## Browser and authenticator support (PRF)
 
 As of late 2026; check current release notes before relying on it.
@@ -282,7 +336,8 @@ with a clear message.
 8. Gate the UI: signed in plus locked shows the unlock screen; signed in plus no
    vault shows setup; recovery codes are shown once and must be acknowledged.
 9. Throttle passphrase and recovery attempts, and limit concurrent Argon2 runs.
-10. Turn off core dumps and document the swap advice.
+10. Turn off core dumps and document the swap advice. In a container, apply the
+    settings in "Running in a container".
 
 ## In Tidemark
 

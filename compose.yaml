@@ -57,6 +57,21 @@ services:
       # - tidemark_db_url
     volumes:
       - ./data:/data
+    # Hardening. Unlocked diary keys live in this container's memory:
+    # - memswap_limit equal to mem_limit means no swap, so keys never get paged
+    #   to disk (needs cgroup v2 with swap accounting: `docker info` must not
+    #   warn "No swap limit support"). 256 MiB leaves room for Argon2's 64 MiB.
+    # - no core dumps (the app also marks itself non-dumpable), no capabilities,
+    #   no privilege escalation, a read-only root filesystem (only /data is written).
+    mem_limit: 256m
+    memswap_limit: 256m
+    ulimits:
+      core: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
     # depends_on:
     #   postgres:
     #     condition: service_healthy
