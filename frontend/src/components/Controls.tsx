@@ -58,15 +58,19 @@ export function ChipPicker({
   onChange,
   render,
   allowCustom = true,
+  others = [],
 }: {
   options: string[]
   selected: string[]
   onChange: (v: string[]) => void
   render?: (o: string) => ReactNode
+  /** Offer an input for custom values; selected custom values show as extra chips. */
   allowCustom?: boolean
+  /** Values another picker sharing `selected` shows, so they aren't repeated here as extras. */
+  others?: string[]
 }) {
   const [custom, setCustom] = useState('')
-  const extra = selected.filter((s) => !options.includes(s))
+  const extra = allowCustom ? selected.filter((s) => !options.includes(s) && !others.includes(s)) : []
   const toggle = (o: string) => onChange(selected.includes(o) ? selected.filter((s) => s !== o) : [...selected, o])
   const add = () => {
     const t = custom.trim().toLowerCase()

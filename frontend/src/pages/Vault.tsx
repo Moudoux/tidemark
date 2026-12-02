@@ -1,4 +1,4 @@
-// First sign-in: choose how to unlock the diary. After a server restart: unlock it.
+// First sign-in: choose how to unlock the diary. Once locked (server restart or "Lock now"): unlock it.
 // How this works is described in docs/encryption-design.md.
 
 import { ArrowLeft, Check, Copy, Download, Fingerprint, KeyRound, LifeBuoy, Lock, LogOut, ShieldCheck } from 'lucide-react'
@@ -309,7 +309,7 @@ function Unlock({ info }: { info: VaultInfo }) {
       </div>
       <h1>Unlock your diary</h1>
       <p className="muted" style={{ margin: '0 0 22px' }}>
-        The server restarted, so your diary is locked. Unlock it once and it stays open until the next restart.
+        Your diary is locked. Unlock it to read and write entries.
       </p>
       {error && (
         <div className="alert" style={{ marginBottom: 16, textAlign: 'left' }}>

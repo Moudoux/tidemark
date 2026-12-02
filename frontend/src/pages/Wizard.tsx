@@ -254,7 +254,12 @@ export default function Wizard() {
             <div className="eyebrow" style={{ marginTop: 8 }}>
               Heavy
             </div>
-            <ChipPicker options={EMOTIONS.unpleasant} selected={data.emotions} onChange={(v) => set('emotions', v)} />
+            <ChipPicker
+              options={EMOTIONS.unpleasant}
+              others={EMOTIONS.pleasant}
+              selected={data.emotions}
+              onChange={(v) => set('emotions', v)}
+            />
           </div>
         </>
       )

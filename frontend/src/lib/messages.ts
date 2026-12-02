@@ -1,6 +1,7 @@
 // Gentle, encouraging copy that reacts to what the user shares.
 
 import type { EntryData } from './api'
+import { EMOTIONS } from './moods'
 
 const pick = <T,>(arr: readonly T[], seed = Math.random()) => arr[Math.floor(seed * arr.length) % arr.length]
 
@@ -76,12 +77,38 @@ export const stepEncouragement = {
   journal: ['This space is just for you — encrypted and private.', 'Write freely. No one is grading this.'],
 }
 
+/** "a", "a and b": the first two items, for naming feelings in a sentence. */
+const listTwo = (xs: string[]) => xs.slice(0, 2).join(' and ')
+
 export function closingMessage(d: EntryData, streak: number): { title: string; body: string } {
   const lines: string[] = []
-  if (d.mood >= 4) {
-    lines.push(pick(["What a day. Hold on to that feeling.", 'Today was a good one — and you noticed it. That matters.']))
+  const emotions = d.emotions ?? []
+  const heavy = emotions.filter((e) => EMOTIONS.unpleasant.includes(e))
+  const pleasant = emotions.filter((e) => EMOTIONS.pleasant.includes(e))
+  const tense =
+    (d.stress ?? 0) >= 7 || (d.anxiety ?? 0) >= 7 || heavy.some((e) => ['stressed', 'anxious', 'overwhelmed'].includes(e))
+  // A good day can still carry weight; don't gloss over what the user named.
+  const mixedGood = d.mood >= 4 && (heavy.length > 0 || tense)
+
+  if (mixedGood) {
+    const named = heavy.length > 0 ? `feeling ${listTwo(heavy)}` : 'the stress in it'
+    lines.push(
+      pick([
+        `A good day overall, even with ${named} — both can be true at once.`,
+        `Good, with some weight in it too. Noticing both ${named} and the good parts is exactly the point.`,
+      ]),
+    )
+  } else if (d.mood >= 4) {
+    lines.push(pick(['What a day. Hold on to that feeling.', 'Today was a good one — and you noticed it. That matters.']))
   } else if (d.mood === 3) {
-    lines.push(pick(["Steady days build strong foundations.", 'Thanks for checking in — consistency is how insight happens.']))
+    lines.push(pick(['Steady days build strong foundations.', 'Thanks for checking in — consistency is how insight happens.']))
+  } else if (pleasant.length > 0) {
+    lines.push(
+      pick([
+        `A hard day, but you still found moments of feeling ${listTwo(pleasant)}. Hold on to those.`,
+        `Not an easy one — and there was still some ${listTwo(pleasant)} in it. That counts.`,
+      ]),
+    )
   } else {
     lines.push(
       pick([
@@ -91,7 +118,7 @@ export function closingMessage(d: EntryData, streak: number): { title: string; b
       ]),
     )
   }
-  if ((d.stress ?? 0) >= 7) lines.push('If you can, do one small thing to unwind before bed — a walk, a shower, a song.')
+  if (tense) lines.push('If you can, do one small thing to unwind before bed — a walk, a shower, a song.')
   if (d.gratitude) lines.push(`And you found something to be grateful for — that's a quiet kind of strength.`)
   if ((d.activities ?? []).includes('exercise') && d.mood >= 3) lines.push('Moving your body showed up today. Nice.')
 
@@ -102,8 +129,10 @@ export function closingMessage(d: EntryData, streak: number): { title: string; b
         ? `${streak}-day streak — you're building a habit!`
         : streak >= 2
           ? `${streak} days in a row. Keep it flowing.`
-          : d.mood >= 4
-            ? 'Saved. What a lovely day.'
+          : mixedGood
+            ? 'Saved. A good day, all things considered.'
+            : d.mood >= 4
+              ? 'Saved. What a lovely day.'
             : 'Saved. Thank you for showing up.'
   return { title, body: lines.join(' ') }
 }
