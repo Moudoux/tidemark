@@ -1512,3 +1512,44 @@ async fn users_are_isolated_over_api_keys_and_mcp() {
         .contains("alpha")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Caching
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn browsers_revalidate_the_app_and_never_store_the_api() {
+    let mut h = harness().await;
+    let dir = std::env::temp_dir().join(format!("tidemark-static-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    let _cleanup = TempDir(dir.clone());
+    std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+    std::fs::write(dir.join("assets/index-abc123.js"), "1").unwrap();
+    let mut cfg = (*h.state.config).clone();
+    cfg.static_dir = dir;
+    h.state.config = Arc::new(cfg);
+
+    let cache = |r: &Reply| {
+        r.headers
+            .get(header::CACHE_CONTROL)
+            .map(|v| v.to_str().unwrap().to_string())
+    };
+    for path in ["/", "/settings", "/entry/2026-12-05"] {
+        let r = h.get(path, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert_eq!(cache(&r).as_deref(), Some("no-cache"), "{path}");
+    }
+    let r = h.get("/assets/index-abc123.js", None).await;
+    assert_eq!(
+        cache(&r).as_deref(),
+        Some("public, max-age=31536000, immutable")
+    );
+    // A missing asset (an old build's) is a 404, never index.html kept a year.
+    let r = h.get("/assets/index-old.js", None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(cache(&r).as_deref(), Some("no-cache"));
+    for path in ["/api/auth/status", "/api/nope"] {
+        let r = h.get(path, None).await;
+        assert_eq!(cache(&r).as_deref(), Some("no-store"), "{path}");
+    }
+}

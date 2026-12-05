@@ -563,6 +563,30 @@ label.field {
   font-size: 0.875rem;
 }
 
+/* A labelled group of controls that isn't a single input (segmented, chips). */
+div.field {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+div.field > * {
+  max-width: 100%;
+}
+
+.field-title {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.field-hint {
+  margin-top: -4px;
+  color: var(--text-2);
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+
 .segmented {
   display: inline-flex;
   background: var(--bg-soft);

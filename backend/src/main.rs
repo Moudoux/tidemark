@@ -21,8 +21,10 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Request},
     http::{HeaderValue, header},
+    middleware::{self, Next},
+    response::Response,
     routing::{delete, get, patch, post, put},
 };
 use serde_json::json;
@@ -121,8 +123,12 @@ fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api", api)
         .route("/mcp", post(mcp::handle))
+        // No SPA fallback under /assets: a missing chunk (an old build's) is a
+        // 404, never an index.html cached for a year.
+        .nest_service("/assets", ServeDir::new(static_dir.join("assets")))
         .fallback_service(spa)
         .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn(cache_policy))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
@@ -144,6 +150,33 @@ fn router(state: AppState) -> Router {
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// How browsers may cache each response. Without a `Cache-Control`, browsers
+/// cache index.html heuristically (from `Last-Modified`) and keep loading the
+/// previous build's bundle for a while after a deploy.
+async fn cache_policy(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let is_api = path.starts_with("/api/") || path == "/api" || path == "/mcp";
+    let is_asset = path.starts_with("/assets/");
+    let mut resp = next.run(req).await;
+    let ok = resp.status().is_success();
+    let value = if is_api {
+        // Decrypted diary data: never kept on disk by the browser.
+        "no-store"
+    } else if is_asset && ok {
+        // Vite puts a content hash in every file name under /assets/.
+        "public, max-age=31536000, immutable"
+    } else {
+        // The SPA shell (index.html for every client route) and the icons:
+        // always revalidate (a cheap 304 when unchanged), so a new build loads
+        // on the next reload.
+        "no-cache"
+    };
+    resp.headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static(value));
+    resp
 }
 
 /// Users' data keys live in this process's memory: keep them out of core dumps

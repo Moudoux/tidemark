@@ -52,7 +52,7 @@ export function KeyForm({
         <input className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus />
       </label>
       <div className="field">
-        <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Access</span>
+        <span className="field-title">Access</span>
         <Segmented
           value={write}
           onChange={setWrite}
@@ -63,12 +63,12 @@ export function KeyForm({
         />
       </div>
       <div className="field">
-        <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>What it can see</span>
-        <span className="subtle">Your mood is always included. Anything left out looks empty to the assistant, and it can't change it.</span>
+        <span className="field-title">What it can see</span>
+        <span className="field-hint">Your mood is always included. Anything you leave out looks empty to the assistant, and it can't change it.</span>
         <ChipPicker options={FIELDS} selected={visible} onChange={setVisible} render={(f) => FIELD_LABELS[f as KeyField]} allowCustom={false} />
       </div>
       <div className="field">
-        <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>How far back</span>
+        <span className="field-title">How far back</span>
         <Segmented
           value={history}
           onChange={setHistory}
@@ -76,10 +76,14 @@ export function KeyForm({
         />
       </div>
       {editing ? (
-        <p className="subtle">An expiry can't be extended. Make a new key instead.</p>
+        <p className="field-hint" style={{ marginTop: 0 }}>
+          {editing.expires_at == null
+            ? 'This key never expires.'
+            : `Expires ${new Date(editing.expires_at * 1000).toLocaleDateString()}. An expiry can't be extended: make a new key instead.`}
+        </p>
       ) : (
         <div className="field">
-          <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Expires after</span>
+          <span className="field-title">Expires after</span>
           <Segmented value={expiry} onChange={setExpiry} options={EXPIRY.map((e) => ({ value: e, label: EXPIRY_LABELS[e] }))} />
         </div>
       )}
