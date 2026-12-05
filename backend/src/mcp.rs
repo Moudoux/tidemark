@@ -12,10 +12,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{Duration, Local};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
-    AppState,
+    AppState, activity,
     auth::{AuthUser, Via, check_origin_headers},
     entries::{self, EntryData, Sentiment},
     error::AppError,
@@ -259,6 +259,15 @@ async fn call_tool(state: &AppState, auth: &AuthUser, params: &Value) -> Value {
         ok = result.is_ok(),
         "mcp tool call"
     );
+    // The details go only into the key's activity log, sealed for its owner.
+    activity::record(
+        state,
+        auth,
+        name,
+        result.is_ok(),
+        call_detail(name, &args, &result),
+    )
+    .await;
     match result {
         Ok(v) => ok(v),
         Err(AppError::Internal(e)) => {
@@ -267,6 +276,55 @@ async fn call_tool(state: &AppState, auth: &AuthUser, params: &Value) -> Value {
         }
         Err(e) => tool_error(e.to_string()),
     }
+}
+
+/// What the activity log keeps of a tool call: the dates, range or period
+/// asked for, how many entries came back, for writes the date and the names
+/// of the fields given, or the error. Never any entry's content.
+fn call_detail(name: &str, args: &Value, result: &Result<Value, AppError>) -> Value {
+    let mut d = Map::new();
+    for k in ["date", "from", "to", "period"] {
+        if let Some(v) = args.get(k).filter(|v| v.is_string()) {
+            d.insert(k.into(), v.clone());
+        }
+    }
+    let v = match result {
+        Ok(v) => v,
+        Err(e) => {
+            d.insert("error".into(), json!(activity::error_text(e)));
+            return Value::Object(d);
+        }
+    };
+    let entries = match name {
+        "get_context" => v["last_7_days"].as_array().map(Vec::len),
+        "list_entries" => v["entries"].as_array().map(Vec::len),
+        "get_entry" => Some(usize::from(!v.get("entry").is_some_and(Value::is_null))),
+        "mood_summary" => v["entries_logged"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok()),
+        _ => None,
+    };
+    if let Some(n) = entries {
+        d.insert("entries".into(), json!(n));
+    }
+    // The range actually used, defaults applied.
+    for k in ["from", "to"] {
+        if let Some(s) = v.get(k).filter(|s| s.is_string()) {
+            d.insert(k.into(), s.clone());
+        }
+    }
+    match name {
+        "log_entry" => {
+            d.insert("date".into(), v["saved"]["date"].clone());
+            d.insert("fields".into(), json!(activity::fields_given(args)));
+        }
+        "add_journal_note" => {
+            d.insert("date".into(), v["saved"]["date"].clone());
+            d.insert("fields".into(), json!(["journal"]));
+        }
+        _ => {}
+    }
+    Value::Object(d)
 }
 
 async fn run_tool(

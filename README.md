@@ -59,6 +59,7 @@ Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`, `OIDC_CLIENT_SECRET`) 
 | `TIDEMARK_OIDC_AUTO_REGISTER` | `false` | `true`: a sign-in by an identity nobody has linked yet creates a new account for it, with its own empty diary. Never creates the first account. |
 | `TIDEMARK_OIDC_ALLOWED_GROUPS` | — | Comma-separated group names. If set, every single sign-on (sign-in, linking, setup, auto-registration) needs at least one of them in the ID token's `groups` claim, and the `groups` scope is requested. |
 | `TIDEMARK_STATIC_DIR` | `./static` (`/app/static` in Docker) | Built frontend |
+| `TIDEMARK_TRUSTED_PROXIES` | — | Comma-separated IPs or CIDRs (`10.0.0.0/8`, `::1`) of reverse proxies whose `X-Forwarded-For` names the client, for throttling wrong API keys. Empty: the TCP peer is the client. Behind a proxy, list the proxy's address here (on the Pi, nginx's), or every client shares the proxy's limit. |
 | `TZ` | UTC | Timezone the MCP tools use for "today" |
 
 ## Single sign-on (OpenID Connect)
@@ -104,6 +105,8 @@ In **Settings → AI companions**, create an API key. The key is shown once. Eac
 
 Making a key, or giving one more than it had, needs your diary unlocked. Narrowing, renaming and revoking don't. A user has at most 20 keys.
 
+**Activity**: each key keeps a log of what it did, under the activity button next to it, and the key list shows its calls over the last 7 days. Every MCP tool call and every REST call made with the key is logged (your own browser isn't): when, which tool or route (`GET /api/entries`), and whether it worked. The details — the dates or period asked for, how many entries came back, for writes the date and the names of the fields given (never their values), or the error — are encrypted with your diary's key, so only you can read them, and only while your diary is unlocked. A call made while it's locked keeps no details. Entries are kept for 90 days, and go when you revoke the key. The log is also at `GET /api/keys/{id}/activity?before=&limit=` (browser sign-in, diary unlocked, 50 a page, newest first; pass the reply's `next` as `before` for the page after).
+
 **Claude Code**
 
 ```sh
@@ -125,7 +128,7 @@ claude mcp add --transport http tidemark https://mood.example.com/mcp \
 }
 ```
 
-**Tools**: `get_context`, `list_entries`, `get_entry` and `mood_summary`; read & write keys also get `log_entry` (without the fields the key can't see) and `add_journal_note` (if it can see the journal). The server's instructions and `get_context` tell the assistant what its key can't see, so it doesn't read empty fields as "nothing happened". `/mcp` refuses requests with a foreign `Origin` (MCP's DNS-rebinding rule) and logs each tool call's user, key and tool, never arguments or results.
+**Tools**: `get_context`, `list_entries`, `get_entry` and `mood_summary`; read & write keys also get `log_entry` (without the fields the key can't see) and `add_journal_note` (if it can see the journal). The server's instructions and `get_context` tell the assistant what its key can't see, so it doesn't read empty fields as "nothing happened". `/mcp` refuses requests with a foreign `Origin` (MCP's DNS-rebinding rule). The server log gets each tool call's user, key and tool, never arguments or results; the details go only to the key's encrypted activity log.
 **Prompts**: `weekly_reflection`, `monthly_review` and `cheer_me_up`.
 
 The server tells the model to be warm and practical, and to gently point you toward real support if your entries suggest you're struggling.
@@ -162,9 +165,11 @@ Manage them in **Settings → Encryption & unlocking**. The full design, threat 
 - **Accounts**: each account's entries, passkeys, API keys, sessions and SSO links are scoped to it in every query, and each entry is also encrypted with its user and date as associated data, so rows can't be moved between accounts.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie, stored server-side only as a SHA-256 hash. State-changing requests with a foreign `Origin` are rejected.
 - **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, expiring, revocable, and limited per key (read or read & write, fields, history window). The limits are enforced where entries are read and written, so REST and MCP can't differ, and stored limits that can't be read mean no access.
+- **Wrong API keys**: failed bearer checks on `/api` and `/mcp` are throttled per client (IPv4 address or IPv6 /64): a burst of 10, then 10 a minute. Once a client has used them up, every request of its carrying a key gets 429 with `Retry-After` before any key is checked, so keys can't be found by guessing. Behind a reverse proxy, set `TIDEMARK_TRUSTED_PROXIES` so the client is read from `X-Forwarded-For` (the right-most address that isn't a trusted proxy).
+- **Key activity**: what each key did is logged for 90 days. The key, time, tool and outcome are stored in the clear; the details are sealed with the user's own data key and bound to their row, like entries, so they can't be read without the user's unlock or moved between rows. A call made while the diary is locked keeps no details, and resetting a diary drops them.
 - **Diary encryption**: each user's entries are sealed with XChaCha20-Poly1305 under that user's own random data key. The data key is stored only wrapped by keys derived from a passkey's PRF output (HKDF), a passphrase (Argon2id, 64 MiB) or a recovery code (160 bits), and is held in memory only while unlocked. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. Wrong passphrases and recovery codes are rate-limited per user. See [docs/encryption-design.md](docs/encryption-design.md).
 - **Server key**: stored passkeys, linked accounts' emails and the single sign-on flow cookie are sealed with the server key from `TIDEMARK_ENCRYPTION_KEY`. At startup Tidemark refuses to run with the wrong key.
-- **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, and the issuer and subject ID of a linked single sign-on account.
+- **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, which tool or route each key called and when, and the issuer and subject ID of a linked single sign-on account.
 - **Threat model**: a stolen disk, database or backup can't reveal mood scores, tags or any text, even together with the server key. Someone who controls the *running* server while you're unlocked can, because the server has to decrypt entries to show them to you and to the MCP tools. On a small server, use zram or no swap so keys in memory can't be paged to disk; the process already refuses core dumps.
 
 **Back up** `data/` (or your Postgres database) **and** the server key file, and make sure every user has kept their recovery code.

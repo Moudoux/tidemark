@@ -589,6 +589,8 @@ div.field > * {
 
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   background: var(--bg-soft);
   padding: 3px;
   border-radius: 9px;
@@ -603,8 +605,16 @@ div.field > * {
   font-weight: 500;
   font-size: 0.84rem;
   color: var(--text-2);
+  white-space: nowrap;
   cursor: pointer;
   transition: color 0.12s, background 0.12s;
+}
+
+/* Five options ("All" … "A year") still fit one row in a phone-width dialog. */
+@media (max-width: 480px) {
+  .segmented button {
+    padding: 5px 9px;
+  }
 }
 
 .segmented button:hover {
@@ -690,6 +700,11 @@ div.field > * {
   font-weight: 500;
   background: var(--bg-soft);
   color: var(--text-2);
+}
+
+.badge.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .alert {
@@ -1465,6 +1480,64 @@ input[type='range'].range.unset::-moz-range-thumb {
 }
 
 /* ---------- settings ---------- */
+
+.activity-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 0.86rem;
+}
+
+.activity-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.activity-list li:last-child {
+  border-bottom: 0;
+}
+
+.activity-list time {
+  flex: 0 0 7.5rem;
+  color: var(--text-3);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  padding-top: 1px;
+}
+
+.activity-list .grow {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.activity-error {
+  color: var(--danger);
+  font-size: 0.8rem;
+  margin-top: 2px;
+}
+
+.activity-lock {
+  flex: none;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+
+@media (max-width: 480px) {
+  .activity-list li {
+    flex-wrap: wrap;
+    gap: 2px 12px;
+  }
+
+  .activity-list time {
+    flex-basis: 100%;
+  }
+}
 
 .list-item {
   display: flex;

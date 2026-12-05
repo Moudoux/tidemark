@@ -1,3 +1,6 @@
+mod activity;
+#[cfg(test)]
+mod activity_tests;
 mod auth;
 mod config;
 mod crypto;
@@ -12,6 +15,7 @@ mod oidc;
 #[cfg(test)]
 mod oidc_tests;
 mod stats;
+mod throttle;
 mod vault;
 #[cfg(test)]
 mod vault_tests;
@@ -50,6 +54,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// Single sign-on, when `TIDEMARK_OIDC_ISSUER` is set.
     pub oidc: Option<Arc<oidc::Provider>>,
+    /// Failed API key checks per client (`throttle.rs`).
+    pub bearer_failures: Arc<throttle::RateLimiter>,
 }
 
 const KEY_CHECK: &[u8] = b"tidemark-key-check-v1";
@@ -97,6 +103,7 @@ fn router(state: AppState) -> Router {
         )
         .route("/keys", get(keys::list).post(keys::create))
         .route("/keys/{id}", patch(keys::update).delete(keys::delete))
+        .route("/keys/{id}/activity", get(activity::list))
         .route("/vault", get(vault::info))
         .route("/vault/passkey/start", post(vault::passkey_start))
         .route("/vault/passkey/finish", post(vault::passkey_finish))
@@ -115,14 +122,31 @@ fn router(state: AppState) -> Router {
         .route("/days", get(entries::days))
         .route("/summary", get(entries::summary))
         .route("/export", get(entries::export))
+        // Route layers run for matched routes only, outermost last: check the
+        // bearer key (and throttle failures), then log what a key did.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            activity::rest,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            throttle::bearer,
+        ))
         .fallback(|| async { error::AppError::NotFound });
+    let mcp =
+        Router::new()
+            .route("/mcp", post(mcp::handle))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                throttle::bearer,
+            ));
 
     let static_dir = state.config.static_dir.clone();
     let spa = ServeDir::new(&static_dir).fallback(ServeFile::new(static_dir.join("index.html")));
 
     Router::new()
         .nest("/api", api)
-        .route("/mcp", post(mcp::handle))
+        .merge(mcp)
         // No SPA fallback under /assets: a missing chunk (an old build's) is a
         // 404, never an index.html cached for a year.
         .nest_service("/assets", ServeDir::new(static_dir.join("assets")))
@@ -231,7 +255,17 @@ async fn serve() -> Result<()> {
         ceremonies: auth::Ceremonies::default(),
         config: Arc::new(config.clone()),
         oidc,
+        bearer_failures: Arc::default(),
     };
+
+    let failures = state.bearer_failures.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            failures.sweep(std::time::Instant::now());
+        }
+    });
 
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
@@ -251,9 +285,16 @@ async fn serve() -> Result<()> {
         .context("TIDEMARK_BIND must be host:port")?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("listening on http://{addr}");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    if !config.trusted_proxies.is_empty() {
+        tracing::info!("trusting X-Forwarded-For from TIDEMARK_TRUSTED_PROXIES");
+    }
+    // The peer address names the client for throttling (`throttle.rs`).
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

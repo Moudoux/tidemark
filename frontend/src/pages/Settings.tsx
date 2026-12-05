@@ -1,4 +1,5 @@
 import {
+  Activity,
   Bot,
   Check,
   Copy,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Modal, Segmented } from '../components/Controls'
+import { KeyActivity } from '../components/KeyActivity'
 import { KeyForm } from '../components/KeyForm'
 import { api, type ApiKey, type Passkey, type SsoIdentity, type VaultInfo } from '../lib/api'
 import { useAuth } from '../lib/auth'
@@ -96,6 +98,7 @@ export default function Settings() {
   const [newKey, setNewKey] = useState<(ApiKey & { key: string }) | null>(null)
   const [creating, setCreating] = useState(false)
   const [editingKey, setEditingKey] = useState<ApiKey | null>(null)
+  const [activityKey, setActivityKey] = useState<ApiKey | null>(null)
   const [renaming, setRenaming] = useState<Passkey | null>(null)
   const [vault, setVault] = useState<VaultInfo | null>(null)
   const [settingPassphrase, setSettingPassphrase] = useState(false)
@@ -370,7 +373,7 @@ export default function Settings() {
               <div className="grow">
                 <div className="row wrap" style={{ gap: 8 }}>
                   <strong>{k.name}</strong>
-                  {k.expired && <span className="badge">Expired</span>}
+                  {k.expired && <span className="badge danger">Expired</span>}
                   {describeKey(k.permissions).map((d) => (
                     <span className="badge" key={d}>
                       {d}
@@ -379,9 +382,13 @@ export default function Settings() {
                 </div>
                 <div className="subtle">
                   <code>{k.prefix}…</code> · created {when(k.created_at)} · last used {when(k.last_used_at)} ·{' '}
+                  {k.calls_7d === 1 ? '1 call' : `${k.calls_7d} calls`} this week ·{' '}
                   {k.expires_at == null ? 'never expires' : `${k.expired ? 'expired' : 'expires'} ${when(k.expires_at)}`}
                 </div>
               </div>
+              <button className="icon-btn" onClick={() => setActivityKey(k)} aria-label={`Activity for ${k.name}`} title="What it did">
+                <Activity size={16} />
+              </button>
               {!k.expired && (
                 <button className="icon-btn" onClick={() => setEditingKey(k)} aria-label={`Change ${k.name}`}>
                   <Pencil size={16} />
@@ -449,6 +456,12 @@ export default function Settings() {
               }, 'Key updated.')
             }
           />
+        </Modal>
+      )}
+
+      {activityKey && (
+        <Modal onClose={() => setActivityKey(null)}>
+          <KeyActivity apiKey={activityKey} onClose={() => setActivityKey(null)} />
         </Modal>
       )}
 

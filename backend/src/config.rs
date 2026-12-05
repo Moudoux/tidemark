@@ -3,6 +3,8 @@ use std::{env, fs, path::PathBuf};
 use anyhow::{Context, Result, bail};
 use url::Url;
 
+use crate::throttle::TrustedProxies;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
@@ -18,6 +20,10 @@ pub struct Config {
     /// Whether passkeys can be used to sign in. Adding passkeys while signed in always works.
     pub passkey_login: bool,
     pub oidc: Option<OidcConfig>,
+    /// Reverse proxies whose `X-Forwarded-For` names the client, for
+    /// throttling failed API key checks (`throttle.rs`). Empty: the TCP peer
+    /// is the client.
+    pub trusted_proxies: TrustedProxies,
 }
 
 /// Single sign-on through any OpenID Connect provider (authorization code flow
@@ -201,6 +207,10 @@ impl Config {
             cookie_secure,
             passkey_login,
             oidc,
+            trusted_proxies: TrustedProxies::parse(
+                &var("TIDEMARK_TRUSTED_PROXIES").unwrap_or_default(),
+            )
+            .map_err(|e| anyhow::anyhow!("TIDEMARK_TRUSTED_PROXIES: {e}"))?,
         })
     }
 

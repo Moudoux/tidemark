@@ -161,6 +161,32 @@ async fn auth_from_bearer(state: &AppState, token: &str) -> AppResult<AuthUser> 
     })
 }
 
+/// The bearer key's check, made once per request by `throttle::bearer`,
+/// which counts the failures.
+#[derive(Clone, Debug)]
+pub(crate) enum Bearer {
+    Valid(AuthUser),
+    Invalid,
+}
+
+/// Check the `Authorization` header, if there is one.
+pub(crate) async fn bearer_from_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<AppResult<AuthUser>> {
+    let h = headers.get(header::AUTHORIZATION)?;
+    let Ok(h) = h.to_str() else {
+        return Some(Err(AppError::Unauthorized));
+    };
+    let Some(token) = h
+        .strip_prefix("Bearer ")
+        .or_else(|| h.strip_prefix("bearer "))
+    else {
+        return Some(Err(AppError::Unauthorized));
+    };
+    Some(auth_from_bearer(state, token.trim()).await)
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
@@ -168,13 +194,13 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if let Some(h) = parts.headers.get(header::AUTHORIZATION) {
-            let h = h.to_str().map_err(|_| AppError::Unauthorized)?;
-            let token = h
-                .strip_prefix("Bearer ")
-                .or_else(|| h.strip_prefix("bearer "))
-                .ok_or(AppError::Unauthorized)?;
-            return auth_from_bearer(state, token.trim()).await;
+        match parts.extensions.get::<Bearer>() {
+            Some(Bearer::Valid(user)) => return Ok(user.clone()),
+            Some(Bearer::Invalid) => return Err(AppError::Unauthorized),
+            None => {}
+        }
+        if let Some(checked) = bearer_from_headers(state, &parts.headers).await {
+            return checked;
         }
 
         let jar = CookieJar::from_headers(&parts.headers);

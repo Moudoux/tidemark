@@ -13,18 +13,18 @@ use crate::oidc_tests::{
 };
 
 /// A user with an unlocked diary; returns their session cookie.
-async fn user(h: &Harness) -> String {
+pub(crate) async fn user(h: &Harness) -> String {
     let id = h.make_user("me").await;
     let s = h.session_for(&id).await;
     h.setup_vault(&s).await;
     s
 }
 
-fn days_ago(n: i64) -> String {
+pub(crate) fn days_ago(n: i64) -> String {
     (Local::now().date_naive() - Duration::days(n)).to_string()
 }
 
-fn full_entry() -> Value {
+pub(crate) fn full_entry() -> Value {
     json!({
         "mood": 4, "happiness": 7, "sleep_hours": 7.5, "emotions": ["calm"],
         "activities": ["walk"], "highlight": "met a friend", "highlight_sentiment": "positive",
@@ -32,7 +32,7 @@ fn full_entry() -> Value {
     })
 }
 
-async fn send_json(
+pub(crate) async fn send_json(
     h: &Harness,
     method: &str,
     path: &str,
@@ -52,16 +52,16 @@ async fn send_json(
     .await
 }
 
-fn cookie(s: &str) -> (&'static str, &str) {
+pub(crate) fn cookie(s: &str) -> (&'static str, &str) {
     (header::COOKIE.as_str(), s)
 }
 
-fn bearer(k: &str) -> (&'static str, &str) {
+pub(crate) fn bearer(k: &str) -> (&'static str, &str) {
     (header::AUTHORIZATION.as_str(), k)
 }
 
 /// A JSON-RPC call to `/mcp`; returns the reply.
-async fn rpc(h: &Harness, key: &str, method: &str, params: Value) -> Reply {
+pub(crate) async fn rpc(h: &Harness, key: &str, method: &str, params: Value) -> Reply {
     h.send(
         Request::post("/mcp")
             .header(header::AUTHORIZATION, key)
@@ -76,7 +76,7 @@ async fn rpc(h: &Harness, key: &str, method: &str, params: Value) -> Reply {
 }
 
 /// A tool call; returns (is_error, the result: JSON, or the error text).
-async fn tool(h: &Harness, key: &str, name: &str, args: Value) -> (bool, Value) {
+pub(crate) async fn tool(h: &Harness, key: &str, name: &str, args: Value) -> (bool, Value) {
     let r = rpc(
         h,
         key,

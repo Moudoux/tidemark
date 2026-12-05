@@ -135,10 +135,31 @@ const MIGRATIONS: &[(i64, &str)] = &[
     UPDATE api_keys SET permissions = '{"write":true}' WHERE scope = 'readwrite'
     "#,
     ),
+    // What each API key did (`activity.rs`): the key, time, tool and outcome
+    // in the clear, the details sealed with the owner's data key (NULL when
+    // the call was made while the diary was locked). Rows go with their key,
+    // and after 90 days.
+    (
+        5,
+        r#"
+    CREATE TABLE key_activity (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+        at BIGINT NOT NULL,
+        tool TEXT NOT NULL,
+        ok BIGINT NOT NULL,
+        sealed BLOB
+    );
+    CREATE INDEX key_activity_key ON key_activity(key_id, id);
+    CREATE INDEX key_activity_at ON key_activity(at)
+    "#,
+    ),
 ];
 
 fn pg_sql(sqlite: &str) -> String {
-    sqlite.replace("BLOB", "BYTEA")
+    sqlite
+        .replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+        .replace("BLOB", "BYTEA")
 }
 
 impl Db {
@@ -612,6 +633,10 @@ impl Db {
             .bind(now() - crate::keys::EXPIRED_KEPT_SECS)
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM key_activity WHERE at < $1")
+            .bind(now() - crate::activity::KEPT_SECS)
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 
@@ -702,6 +727,99 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    // ---- what API keys did ----
+
+    /// Record a call made with a key. `seal(id)` gives the sealed details for
+    /// the new row's id (they're bound to it), or `None` to keep none.
+    pub async fn insert_activity(
+        &self,
+        key_id: &str,
+        tool: &str,
+        ok: bool,
+        seal: impl FnOnce(i64) -> Result<Option<Vec<u8>>>,
+    ) -> Result<i64> {
+        let mut tx = self.pool.begin().await?;
+        let id: i64 = sqlx::query(
+            "INSERT INTO key_activity (key_id, at, tool, ok) VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(key_id)
+        .bind(now())
+        .bind(tool)
+        .bind(i64::from(ok))
+        .fetch_one(&mut *tx)
+        .await?
+        .get(0);
+        if let Some(sealed) = seal(id)? {
+            sqlx::query("UPDATE key_activity SET sealed = $1 WHERE id = $2")
+                .bind(sealed)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Up to `limit` of a key's calls before row `before`, newest first;
+    /// `None` if the user has no such key.
+    pub async fn list_activity(
+        &self,
+        user_id: &str,
+        key_id: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Option<Vec<ActivityRow>>> {
+        let owned = sqlx::query("SELECT 1 FROM api_keys WHERE id = $1 AND user_id = $2")
+            .bind(key_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some();
+        if !owned {
+            return Ok(None);
+        }
+        let rows = sqlx::query(
+            "SELECT id, at, tool, ok, sealed FROM key_activity WHERE key_id = $1 AND id < $2 \
+             ORDER BY id DESC LIMIT $3",
+        )
+        .bind(key_id)
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| ActivityRow {
+                    id: r.get(0),
+                    at: r.get(1),
+                    tool: r.get(2),
+                    ok: r.get::<i64, _>(3) != 0,
+                    sealed: r.get(4),
+                })
+                .collect(),
+        ))
+    }
+
+    /// Calls per key of the user's since `since` (unix seconds).
+    pub async fn activity_counts(
+        &self,
+        user_id: &str,
+        since: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        let rows = sqlx::query(
+            "SELECT a.key_id, COUNT(*) FROM key_activity a JOIN api_keys k ON k.id = a.key_id \
+             WHERE k.user_id = $1 AND a.at >= $2 GROUP BY a.key_id",
+        )
+        .bind(user_id)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>(0), r.get::<i64, _>(1)))
+            .collect())
     }
 
     // ---- vaults and unlockers ----
@@ -815,6 +933,8 @@ impl Db {
     pub async fn reset_vault(&self, user_id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         for sql in [
+            // Sealed with the key being forgotten: keep only the plain columns.
+            "UPDATE key_activity SET sealed = NULL WHERE key_id IN (SELECT id FROM api_keys WHERE user_id = $1)",
             "DELETE FROM entries WHERE user_id = $1",
             "DELETE FROM unlockers WHERE user_id = $1",
             "DELETE FROM vaults WHERE user_id = $1",
@@ -1070,6 +1190,15 @@ fn unlocker_row(r: AnyRow) -> UnlockerRow {
         created_at: r.get(7),
         last_used_at: r.get(8),
     }
+}
+
+/// One call made with an API key; `sealed` is `None` when no details were kept.
+pub struct ActivityRow {
+    pub id: i64,
+    pub at: i64,
+    pub tool: String,
+    pub ok: bool,
+    pub sealed: Option<Vec<u8>>,
 }
 
 pub struct EntryRow {

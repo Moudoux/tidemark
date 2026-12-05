@@ -258,6 +258,8 @@ pub struct KeyInfo {
     expires_at: Option<i64>,
     last_used_at: Option<i64>,
     expired: bool,
+    /// Calls made with it in the last 7 days (`activity.rs`).
+    calls_7d: i64,
 }
 
 impl From<ApiKeyRow> for KeyInfo {
@@ -271,6 +273,7 @@ impl From<ApiKeyRow> for KeyInfo {
             created_at: k.created_at,
             expires_at: k.expires_at,
             last_used_at: k.last_used_at,
+            calls_7d: 0,
         }
     }
 }
@@ -278,13 +281,23 @@ impl From<ApiKeyRow> for KeyInfo {
 /// `GET /api/keys`. Works while locked, so keys can always be seen and revoked.
 pub async fn list(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Vec<KeyInfo>>> {
     auth.require_session()?;
+    let counts = state
+        .db
+        .activity_counts(&auth.user_id, db::now() - 7 * 86_400)
+        .await?;
     Ok(Json(
         state
             .db
             .list_api_keys(&auth.user_id)
             .await?
             .into_iter()
-            .map(KeyInfo::from)
+            .map(|k| {
+                let calls_7d = counts.get(&k.id).copied().unwrap_or(0);
+                KeyInfo {
+                    calls_7d,
+                    ..KeyInfo::from(k)
+                }
+            })
             .collect(),
     ))
 }

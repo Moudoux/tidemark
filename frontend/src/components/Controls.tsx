@@ -1,5 +1,6 @@
 import { Plus, X } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { cap } from '../lib/moods'
 
 export function Slider({
@@ -131,13 +132,17 @@ export function Segmented<T extends string>({
   )
 }
 
+/** A dialog over the whole window. Rendered into `<body>`: inside a page, an
+ * ancestor's transform (the `.rise` entrance animation) would make it the
+ * containing block, and the backdrop would cover only that page. */
 export function Modal({ children, onClose }: { children: ReactNode; onClose: () => void }) {
-  return (
+  return createPortal(
     <div className="modal-backdrop" onClick={onClose}>
       <div className="card modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         {children}
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }
 

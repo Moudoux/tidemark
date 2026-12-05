@@ -244,6 +244,7 @@ fn config(issuer: &str, setup_token: Option<&str>, passkey_login: bool) -> Confi
             auto_register: false,
             allowed_groups: vec![],
         }),
+        trusted_proxies: Default::default(),
     }
 }
 
@@ -274,6 +275,7 @@ async fn harness_custom(
         ceremonies: auth::Ceremonies::default(),
         config: Arc::new(cfg),
         oidc: Some(Arc::new(provider)),
+        bearer_failures: Arc::default(),
     };
     Harness {
         state,
@@ -288,7 +290,7 @@ pub(crate) async fn harness() -> Harness {
 
 pub(crate) struct Reply {
     pub(crate) status: StatusCode,
-    headers: HeaderMap,
+    pub(crate) headers: HeaderMap,
     pub(crate) body: Value,
 }
 

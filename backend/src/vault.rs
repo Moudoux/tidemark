@@ -95,7 +95,8 @@ impl Default for Keyring {
 }
 
 impl Keyring {
-    fn get(&self, user_id: &str) -> Option<Arc<UserKey>> {
+    /// The user's data key, if their diary is unlocked.
+    pub(crate) fn get(&self, user_id: &str) -> Option<Arc<UserKey>> {
         self.keys.read().unwrap().get(user_id).cloned()
     }
 

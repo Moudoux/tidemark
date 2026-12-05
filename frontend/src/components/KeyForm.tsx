@@ -79,7 +79,7 @@ export function KeyForm({
         <p className="field-hint" style={{ marginTop: 0 }}>
           {editing.expires_at == null
             ? 'This key never expires.'
-            : `Expires ${new Date(editing.expires_at * 1000).toLocaleDateString()}. An expiry can't be extended: make a new key instead.`}
+            : `Expires ${new Date(editing.expires_at * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}. An expiry can't be extended: make a new key instead.`}
         </p>
       ) : (
         <div className="field">

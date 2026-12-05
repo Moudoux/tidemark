@@ -221,9 +221,13 @@ the authenticator, passphrase or code.
 With the disk *and* the server key, an attacker can read the metadata the app
 seals with the server key, as well as everything it keeps in the clear. In
 Tidemark that is: usernames and display names, the dates you checked in,
-timestamps, passkey and API-key names, passkey public keys, and linked SSO
-accounts (issuer, subject and email). They can't read anything sealed with a
-user's DEK: moods, scales, tags and all text.
+timestamps, passkey and API-key names, which tool or route each API key called
+and when, passkey public keys, and linked SSO accounts (issuer, subject and
+email). They can't read anything sealed with a user's DEK: moods, scales, tags
+and all text, and the details of each API key call (dates asked for, entry
+counts, names of fields written, errors), which are sealed with
+`aad = "activity:<user>:<key>:<row id>"`. A call made while the user is locked
+keeps no details, since there is no DEK to seal them with.
 
 Why keep a server key at all? It still protects that metadata when only the
 database leaks (a Postgres dump, a database backup stored without the key

@@ -144,6 +144,34 @@ export interface ApiKey {
   expires_at: number | null
   last_used_at: number | null
   expired: boolean
+  /** Calls made with it in the last 7 days. */
+  calls_7d: number
+}
+
+/** What a key's call kept, sealed for its owner. Never any entry's content. */
+export interface KeyCallDetail {
+  date?: string
+  from?: string
+  to?: string
+  period?: string
+  /** How many entries came back. */
+  entries?: number
+  /** How many logged days came back (`GET /api/days`). */
+  days?: number
+  /** For writes: the names of the fields given. */
+  fields?: string[]
+  error?: string
+}
+
+/** One MCP tool call or REST call made with a key. */
+export interface KeyCall {
+  id: number
+  at: number
+  /** An MCP tool name, or for REST the method and route (`GET /api/entries`). */
+  tool: string
+  ok: boolean
+  /** null when the call was made while the diary was locked. */
+  detail: KeyCallDetail | null
 }
 
 export class ApiError extends Error {
@@ -237,4 +265,9 @@ export const api = {
   updateApiKey: (id: string, name: string, permissions: KeyPermissions) =>
     request('PATCH', `/keys/${encodeURIComponent(id)}`, { name, permissions }),
   deleteApiKey: (id: string) => request('DELETE', `/keys/${encodeURIComponent(id)}`),
+  keyActivity: (id: string, before?: number) =>
+    request<{ calls: KeyCall[]; next: number | null }>(
+      'GET',
+      `/keys/${encodeURIComponent(id)}/activity${q({ before: before?.toString() })}`,
+    ),
 }
