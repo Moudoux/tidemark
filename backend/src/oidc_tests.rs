@@ -37,7 +37,7 @@ use crate::{
 
 const CLIENT_ID: &str = "tidemark-test";
 const CLIENT_SECRET: &str = "test-client-secret";
-const ORIGIN: &str = "http://localhost:8080";
+pub(crate) const ORIGIN: &str = "http://localhost:8080";
 
 // ---------------------------------------------------------------------------
 // Mock provider
@@ -865,9 +865,13 @@ async fn upgrade_from_v1_keeps_everything() {
     db.create_session("hash", "u1", db::now() + 3600)
         .await
         .unwrap();
-    db.insert_api_key("k1", "u1", "Claude", "tdm_abc", "khash", "read")
-        .await
-        .unwrap();
+    // As v1 wrote it: only the v1 columns.
+    sqlx::query(
+        "INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scope, created_at) VALUES ('k1', 'u1', 'Claude', 'tdm_abc', 'khash', 'read', 1)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let sealed = cipher.encrypt("entry:u1:2026-01-01", b"secret").unwrap();
     db.upsert_entry("u1", "2026-01-01", sealed.clone())
         .await
@@ -1332,7 +1336,7 @@ async fn users_are_isolated_over_rest() {
     let kb = h
         .post(
             "/api/keys",
-            json!({ "name": "B", "scope": "read" }),
+            key_body("B", json!({ "write": false })),
             Some(&sb),
         )
         .await;
@@ -1371,15 +1375,26 @@ async fn users_are_isolated_over_rest() {
     assert_eq!(get_with(&h, cb, "/api/days").await.status, StatusCode::OK);
 }
 
-pub(crate) async fn rw_key(h: &Harness, session: &str) -> String {
+/// A body for `POST /api/keys`: a key that expires in 30 days.
+pub(crate) fn key_body(name: &str, permissions: Value) -> Value {
+    json!({
+        "name": name,
+        "expires_at": crate::db::now() + 30 * 86_400,
+        "permissions": permissions,
+    })
+}
+
+/// Make a key with these permissions; returns the `Authorization` value.
+pub(crate) async fn key_with(h: &Harness, session: &str, permissions: Value) -> String {
     let r = h
-        .post(
-            "/api/keys",
-            json!({ "name": "k", "scope": "readwrite" }),
-            Some(session),
-        )
+        .post("/api/keys", key_body("k", permissions), Some(session))
         .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     format!("Bearer {}", r.body["key"].as_str().unwrap())
+}
+
+pub(crate) async fn rw_key(h: &Harness, session: &str) -> String {
+    key_with(h, session, json!({ "write": true })).await
 }
 
 #[tokio::test]

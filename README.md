@@ -95,7 +95,14 @@ The link is valid for 15 minutes and works once. The command only runs in a term
 
 ## Connecting an AI (MCP)
 
-In **Settings → AI companions**, create an API key. **Read only** is the safe default; **read & write** also lets the assistant log entries when you ask it to. The key is shown once.
+In **Settings → AI companions**, create an API key. The key is shown once. Each key has its own limits, which you can change later:
+
+- **Access**: **read only** (the default) or **read & write**, which also lets the assistant log entries when you ask it to.
+- **What it can see**: leave out any of scales, sleep, emotions, activities, highlight, gratitude and journal. Your mood is always included. A left-out field looks empty to the key, and the key can't change it: setting it is refused, and replacing an entry keeps what's stored there. A key that can't see every field can't delete entries.
+- **How far back**: everything, or only the last 7, 30, 90 or 365 days, counted from the server's today. Older days look as if nothing was logged, and the key can't change them.
+- **Expiry**: every new key expires, between an hour and a year out, and can't be extended. Expired keys stop working at once and are deleted 30 days later. Keys made before this existed keep their access and don't expire.
+
+Making a key, or giving one more than it had, needs your diary unlocked. Narrowing, renaming and revoking don't. A user has at most 20 keys.
 
 **Claude Code**
 
@@ -118,17 +125,17 @@ claude mcp add --transport http tidemark https://mood.example.com/mcp \
 }
 ```
 
-**Tools**: `get_context`, `list_entries`, `get_entry` and `mood_summary`; read & write keys also get `log_entry` and `add_journal_note`.
+**Tools**: `get_context`, `list_entries`, `get_entry` and `mood_summary`; read & write keys also get `log_entry` (without the fields the key can't see) and `add_journal_note` (if it can see the journal). The server's instructions and `get_context` tell the assistant what its key can't see, so it doesn't read empty fields as "nothing happened". `/mcp` refuses requests with a foreign `Origin` (MCP's DNS-rebinding rule) and logs each tool call's user, key and tool, never arguments or results.
 **Prompts**: `weekly_reflection`, `monthly_review` and `cheer_me_up`.
 
 The server tells the model to be warm and practical, and to gently point you toward real support if your entries suggest you're struggling.
 
 ### REST API
 
-The same keys work as `Authorization: Bearer tdm_…` on:
+The same keys, with the same limits, work as `Authorization: Bearer tdm_…` on:
 
 - `GET /api/entries?from=YYYY-MM-DD&to=YYYY-MM-DD`
-- `GET|PUT|DELETE /api/entries/{date}` (writes need a read & write key)
+- `GET|PUT|DELETE /api/entries/{date}` (writes need a read & write key; deleting, one that sees every field)
 - `GET /api/summary?from=…&to=…`
 - `GET /api/days`
 
@@ -154,7 +161,7 @@ Manage them in **Settings → Encryption & unlocking**. The full design, threat 
 - **Single sign-on**: OpenID Connect via [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs) over rustls. State, nonce and the PKCE verifier travel in a short-lived (10 minute) `HttpOnly`, `SameSite=Lax` cookie, sealed with the server key and scoped to the callback path. It's `Lax` so it survives the redirect back from the provider. Identities are keyed by (issuer, `sub`) and must be linked explicitly, unless auto-registration is on, in which case an unknown identity gets a *new* account and never an existing one. `TIDEMARK_OIDC_ALLOWED_GROUPS` can require group membership for every single sign-on. How you sign in never affects encryption.
 - **Accounts**: each account's entries, passkeys, API keys, sessions and SSO links are scoped to it in every query, and each entry is also encrypted with its user and date as associated data, so rows can't be moved between accounts.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie, stored server-side only as a SHA-256 hash. State-changing requests with a foreign `Origin` are rejected.
-- **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, scoped to read or read & write, and revocable.
+- **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, expiring, revocable, and limited per key (read or read & write, fields, history window). The limits are enforced where entries are read and written, so REST and MCP can't differ, and stored limits that can't be read mean no access.
 - **Diary encryption**: each user's entries are sealed with XChaCha20-Poly1305 under that user's own random data key. The data key is stored only wrapped by keys derived from a passkey's PRF output (HKDF), a passphrase (Argon2id, 64 MiB) or a recovery code (160 bits), and is held in memory only while unlocked. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. Wrong passphrases and recovery codes are rate-limited per user. See [docs/encryption-design.md](docs/encryption-design.md).
 - **Server key**: stored passkeys, linked accounts' emails and the single sign-on flow cookie are sealed with the server key from `TIDEMARK_ENCRYPTION_KEY`. At startup Tidemark refuses to run with the wrong key.
 - **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, and the issuer and subject ID of a linked single sign-on account.
@@ -177,10 +184,11 @@ Layout:
 
 ```
 backend/    Rust (axum, sqlx Any: SQLite/Postgres, webauthn-rs, XChaCha20-Poly1305)
-  src/auth.rs     passkeys, sessions, sign-in links, API keys
+  src/auth.rs     passkeys, sessions, sign-in links, API-key sign-in
+  src/keys.rs     API keys and what each may see and do
   src/oidc.rs     single sign-on (OpenID Connect)
   src/vault.rs    per-user data keys: unlock with passkey PRF, passphrase or recovery code
-  src/entries.rs  diary CRUD + encryption
+  src/entries.rs  diary CRUD + encryption, applying each key's limits
   src/stats.rs    insights & streaks
   src/mcp.rs      MCP server (Streamable HTTP, JSON responses)
 frontend/   React + Vite + TypeScript, recharts

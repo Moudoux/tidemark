@@ -1,12 +1,14 @@
 //! A minimal Model Context Protocol server (Streamable HTTP, stateless JSON
 //! responses) so an LLM can read — and, with a read/write key, add to — the diary.
 //!
-//! Endpoint: `POST /mcp` with `Authorization: Bearer tdm_...`.
+//! Endpoint: `POST /mcp` with `Authorization: Bearer tdm_...`. What a key
+//! may see and do is its own (`keys.rs`): the tool list, the `log_entry`
+//! schema and the instructions follow it, and `entries.rs` enforces it.
 
 use axum::{
     Json,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use chrono::{Duration, Local};
@@ -14,9 +16,10 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::{AuthUser, Via},
+    auth::{AuthUser, Via, check_origin_headers},
     entries::{self, EntryData, Sentiment},
     error::AppError,
+    keys::{Field, Permissions},
 };
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -32,6 +35,7 @@ someone they trust or a local crisis line.";
 
 pub async fn handle(
     State(state): State<AppState>,
+    headers: HeaderMap,
     auth: AuthUser,
     Json(body): Json<Value>,
 ) -> Response {
@@ -39,6 +43,10 @@ pub async fn handle(
         // Browser sessions shouldn't drive MCP; this keeps the CSRF surface tiny.
         return AppError::Forbidden("Use an API key (Authorization: Bearer ...) for MCP.".into())
             .into_response();
+    }
+    // MCP's rule against DNS rebinding: a browser page elsewhere mustn't reach us.
+    if let Err(e) = check_origin_headers(&headers, &state) {
+        return e.into_response();
     }
 
     let responses: Vec<Value> = match body {
@@ -81,9 +89,9 @@ async fn handle_message(state: &AppState, auth: &AuthUser, msg: Value) -> Option
     }
 
     let result = match method.as_str() {
-        "initialize" => Ok(initialize(&params)),
+        "initialize" => Ok(initialize(&params, &auth.permissions())),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools(auth.can_write()) })),
+        "tools/list" => Ok(json!({ "tools": tools(&auth.permissions()) })),
         "tools/call" => Ok(call_tool(state, auth, &params).await),
         "prompts/list" => Ok(json!({ "prompts": prompts() })),
         "prompts/get" => get_prompt(&params),
@@ -100,7 +108,7 @@ async fn handle_message(state: &AppState, auth: &AuthUser, msg: Value) -> Option
     })
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, perms: &Permissions) -> Value {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -114,7 +122,10 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false }, "prompts": { "listChanged": false } },
         "serverInfo": { "name": "tidemark", "title": "Tidemark mood diary", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": INSTRUCTIONS,
+        "instructions": match perms.describe_limits() {
+            Some(limits) => format!("{INSTRUCTIONS}\n\n{limits}"),
+            None => INSTRUCTIONS.to_string(),
+        },
     })
 }
 
@@ -126,7 +137,7 @@ fn scale(desc: &str) -> Value {
     json!({ "type": "integer", "minimum": 1, "maximum": 10, "description": desc })
 }
 
-fn tools(can_write: bool) -> Vec<Value> {
+fn tools(perms: &Permissions) -> Vec<Value> {
     let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
     let mut t = vec![
         json!({
@@ -165,26 +176,42 @@ fn tools(can_write: bool) -> Vec<Value> {
             "annotations": read_only,
         }),
     ];
-    if can_write {
+    if perms.write {
+        let mut props = json!({
+            "date": date_prop("YYYY-MM-DD (default today)"),
+            "mood": { "type": "integer", "minimum": 1, "maximum": 5, "description": "1 rough, 2 low, 3 okay, 4 good, 5 great" },
+            "happiness": scale("1–10"), "stress": scale("1–10"), "energy": scale("1–10"),
+            "anxiety": scale("1–10"), "sleep_quality": scale("1–10"),
+            "sleep_hours": { "type": "number", "minimum": 0, "maximum": 24 },
+            "emotions": { "type": "array", "items": { "type": "string" } },
+            "activities": { "type": "array", "items": { "type": "string" } },
+            "highlight": { "type": "string", "description": "Something particular that happened" },
+            "highlight_sentiment": { "type": "string", "enum": ["positive", "neutral", "negative"] },
+            "gratitude": { "type": "string" },
+            "journal": { "type": "string" },
+        });
+        // A key can't set what it can't see.
+        if let Some(o) = props.as_object_mut() {
+            for f in &perms.hidden {
+                for p in f.properties() {
+                    o.remove(*p);
+                }
+            }
+        }
+        let hidden_note = if perms.hidden.is_empty() {
+            ""
+        } else {
+            " Fields this key can't see are kept as they are."
+        };
         t.push(json!({
             "name": "log_entry",
             "title": "Log or update a day",
-            "description": "Create or replace the entry for a date. Only do this when the user explicitly asks you to record something. Fields you omit are cleared, so fetch the existing entry first and merge if updating.",
-            "inputSchema": { "type": "object", "required": ["mood"], "properties": {
-                "date": date_prop("YYYY-MM-DD (default today)"),
-                "mood": { "type": "integer", "minimum": 1, "maximum": 5, "description": "1 rough, 2 low, 3 okay, 4 good, 5 great" },
-                "happiness": scale("1–10"), "stress": scale("1–10"), "energy": scale("1–10"),
-                "anxiety": scale("1–10"), "sleep_quality": scale("1–10"),
-                "sleep_hours": { "type": "number", "minimum": 0, "maximum": 24 },
-                "emotions": { "type": "array", "items": { "type": "string" } },
-                "activities": { "type": "array", "items": { "type": "string" } },
-                "highlight": { "type": "string", "description": "Something particular that happened" },
-                "highlight_sentiment": { "type": "string", "enum": ["positive", "neutral", "negative"] },
-                "gratitude": { "type": "string" },
-                "journal": { "type": "string" },
-            }},
+            "description": format!("Create or replace the entry for a date. Only do this when the user explicitly asks you to record something. Fields you omit are cleared, so fetch the existing entry first and merge if updating.{hidden_note}"),
+            "inputSchema": { "type": "object", "required": ["mood"], "properties": props },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
         }));
+    }
+    if perms.write && !perms.hides(Field::Journal) {
         t.push(json!({
             "name": "add_journal_note",
             "title": "Add a journal note",
@@ -223,7 +250,16 @@ async fn call_tool(state: &AppState, auth: &AuthUser, params: &Value) -> Value {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    match run_tool(state, auth, name, &args).await {
+    let result = run_tool(state, auth, name, &args).await;
+    // Who called what, never the arguments or results.
+    tracing::info!(
+        user_id = %auth.user_id,
+        key_id = auth.key_id().unwrap_or_default(),
+        tool = name,
+        ok = result.is_ok(),
+        "mcp tool call"
+    );
+    match result {
         Ok(v) => ok(v),
         Err(AppError::Internal(e)) => {
             tracing::error!("mcp tool {name} failed: {e:#}");
@@ -241,12 +277,21 @@ async fn run_tool(
 ) -> Result<Value, AppError> {
     let today = Local::now().date_naive();
     let uid = &auth.user_id;
+    let perms = auth.permissions();
     match name {
         "get_context" => {
             let user = state.db.get_user(uid).await?;
-            let recent = entries::load_range(state, uid, today - Duration::days(6), today).await?;
-            let summary =
-                entries::summarize(state, uid, today - Duration::days(29), today, today).await?;
+            let recent = entries::load_range(state, auth, today - Duration::days(6), today).await?;
+            let summary = entries::summarize(
+                state,
+                auth,
+                perms.since(today).map_or(today - Duration::days(29), |s| {
+                    s.max(today - Duration::days(29))
+                }),
+                today,
+                today,
+            )
+            .await?;
             Ok(json!({
                 "today": today.to_string(),
                 "weekday": today.format("%A").to_string(),
@@ -255,13 +300,19 @@ async fn run_tool(
                 "last_7_days": recent,
                 "last_30_days_summary": summary,
                 "mood_scale": { "1": "rough", "2": "low", "3": "okay", "4": "good", "5": "great" },
+                "access": {
+                    "can_write": perms.write,
+                    "hidden_fields": perms.hidden,
+                    "history_days": perms.history_days,
+                    "note": perms.describe_limits(),
+                },
             }))
         }
         "list_entries" => {
             let (from, to) =
                 entries::resolve_range(str_arg(args, "from"), str_arg(args, "to"), today)?;
             Ok(
-                json!({ "from": from.to_string(), "to": to.to_string(), "entries": entries::load_range(state, uid, from, to).await? }),
+                json!({ "from": from.to_string(), "to": to.to_string(), "entries": entries::load_range(state, auth, from, to).await? }),
             )
         }
         "get_entry" => {
@@ -269,7 +320,7 @@ async fn run_tool(
                 str_arg(args, "date")
                     .ok_or_else(|| AppError::BadRequest("date is required".into()))?,
             )?;
-            Ok(match entries::load_one(state, uid, date).await? {
+            Ok(match entries::load_one(state, auth, date).await? {
                 Some(e) => json!(e),
                 None => {
                     json!({ "date": date.to_string(), "entry": null, "note": "Nothing logged for this day." })
@@ -293,7 +344,7 @@ async fn run_tool(
                 None => entries::resolve_range(str_arg(args, "from"), str_arg(args, "to"), today)?,
             };
             Ok(json!(
-                entries::summarize(state, uid, from, to, today).await?
+                entries::summarize(state, auth, from, to, today).await?
             ))
         }
         "log_entry" => {
@@ -308,18 +359,23 @@ async fn run_tool(
             }
             let data: EntryData = serde_json::from_value(obj)
                 .map_err(|e| AppError::BadRequest(format!("invalid entry: {e}")))?;
-            let saved = entries::save(state, uid, date, data).await?;
+            let saved = entries::save(state, auth, date, data).await?;
             Ok(json!({ "saved": saved }))
         }
         "add_journal_note" => {
             auth.require_write()?;
+            if perms.hides(Field::Journal) {
+                return Err(AppError::Forbidden(
+                    "This API key may not change the journal.".into(),
+                ));
+            }
             let date = match str_arg(args, "date") {
                 Some(d) => entries::parse_day(d)?,
                 None => today,
             };
             let text = str_arg(args, "text")
                 .ok_or_else(|| AppError::BadRequest("text is required".into()))?;
-            let mut data = match entries::load_one(state, uid, date).await? {
+            let mut data = match entries::load_one(state, auth, date).await? {
                 Some(e) => e.data,
                 None => {
                     let mood = args.get("mood").and_then(Value::as_u64).ok_or_else(|| {
@@ -339,7 +395,7 @@ async fn run_tool(
                 Some(existing) => format!("{existing}\n\n{text}"),
                 None => text.to_string(),
             });
-            let saved = entries::save(state, uid, date, data).await?;
+            let saved = entries::save(state, auth, date, data).await?;
             Ok(json!({ "saved": saved }))
         }
         other => Err(AppError::BadRequest(format!("Unknown tool: {other}"))),

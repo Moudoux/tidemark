@@ -2,6 +2,7 @@
 //! Single sign-on (OpenID Connect) lives in `oidc.rs` and ends in the same sessions.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
@@ -25,6 +26,7 @@ use crate::{
     crypto::{self, ct_eq, sha256_hex},
     db::{self, User},
     error::{AppError, AppResult},
+    keys::Permissions,
 };
 
 pub const SESSION_COOKIE: &str = "tidemark_session";
@@ -90,30 +92,7 @@ pub fn build_webauthn(cfg: &crate::config::Config) -> anyhow::Result<Webauthn> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Via {
     Session,
-    ApiKey { scope: Scope, key_id: String },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Scope {
-    Read,
-    ReadWrite,
-}
-
-impl Scope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Scope::Read => "read",
-            Scope::ReadWrite => "readwrite",
-        }
-    }
-    fn parse(s: &str) -> Scope {
-        if s == "readwrite" {
-            Scope::ReadWrite
-        } else {
-            Scope::Read
-        }
-    }
+    ApiKey { perms: Permissions, key_id: String },
 }
 
 #[derive(Clone, Debug)]
@@ -134,17 +113,28 @@ impl AuthUser {
         }
     }
 
-    pub fn require_write(&self) -> AppResult<()> {
+    /// What this caller may do: everything for a browser session, the key's
+    /// own permissions for an API key.
+    pub fn permissions(&self) -> Cow<'_, Permissions> {
         match &self.via {
-            Via::ApiKey {
-                scope: Scope::Read, ..
-            } => Err(AppError::Forbidden("This API key is read-only.".into())),
-            _ => Ok(()),
+            Via::Session => Cow::Owned(Permissions::full()),
+            Via::ApiKey { perms, .. } => Cow::Borrowed(perms),
         }
     }
 
-    pub fn can_write(&self) -> bool {
-        self.require_write().is_ok()
+    pub fn key_id(&self) -> Option<&str> {
+        match &self.via {
+            Via::Session => None,
+            Via::ApiKey { key_id, .. } => Some(key_id),
+        }
+    }
+
+    pub fn require_write(&self) -> AppResult<()> {
+        if self.permissions().write {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden("This API key is read-only.".into()))
+        }
     }
 }
 
@@ -152,6 +142,7 @@ async fn auth_from_bearer(state: &AppState, token: &str) -> AppResult<AuthUser> 
     if !token.starts_with(API_KEY_PREFIX) {
         return Err(AppError::Unauthorized);
     }
+    // Expired keys aren't found.
     let key = state
         .db
         .find_api_key(&sha256_hex(token))
@@ -164,7 +155,7 @@ async fn auth_from_bearer(state: &AppState, token: &str) -> AppResult<AuthUser> 
     Ok(AuthUser {
         user_id: key.user_id,
         via: Via::ApiKey {
-            scope: Scope::parse(&key.scope),
+            perms: Permissions::parse(&key.permissions),
             key_id: key.id,
         },
     })
@@ -771,63 +762,6 @@ pub async fn delete_passkey(
     }
     crate::vault::check_passkey_removal(&state, &auth.user_id, &id).await?;
     if !state.db.delete_passkey(&auth.user_id, &id).await? {
-        return Err(AppError::NotFound);
-    }
-    Ok(Json(json!({ "ok": true })))
-}
-
-// ---------------------------------------------------------------------------
-// API keys
-// ---------------------------------------------------------------------------
-
-pub async fn list_api_keys(
-    State(state): State<AppState>,
-    auth: AuthUser,
-) -> AppResult<Json<Vec<db::ApiKeyRow>>> {
-    auth.require_session()?;
-    Ok(Json(state.db.list_api_keys(&auth.user_id).await?))
-}
-
-#[derive(Deserialize)]
-pub struct NewApiKey {
-    name: String,
-    scope: Scope,
-}
-
-pub async fn create_api_key(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Json(body): Json<NewApiKey>,
-) -> AppResult<Json<Value>> {
-    auth.require_session()?;
-    let name = clean_name(&body.name, 64)?;
-    let secret = format!("{API_KEY_PREFIX}{}", crypto::random_token(32));
-    let id = Uuid::new_v4().to_string();
-    let prefix: String = secret.chars().take(API_KEY_PREFIX.len() + 6).collect();
-    state
-        .db
-        .insert_api_key(
-            &id,
-            &auth.user_id,
-            &name,
-            &prefix,
-            &sha256_hex(&secret),
-            body.scope.as_str(),
-        )
-        .await?;
-    // The full key is returned exactly once, to the signed-in browser session.
-    Ok(Json(
-        json!({ "id": id, "name": name, "scope": body.scope, "prefix": prefix, "key": secret }),
-    ))
-}
-
-pub async fn delete_api_key(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Path(id): Path<String>,
-) -> AppResult<Json<Value>> {
-    auth.require_session()?;
-    if !state.db.delete_api_key(&auth.user_id, &id).await? {
         return Err(AppError::NotFound);
     }
     Ok(Json(json!({ "ok": true })))

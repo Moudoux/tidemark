@@ -4,6 +4,9 @@ mod crypto;
 mod db;
 mod entries;
 mod error;
+mod keys;
+#[cfg(test)]
+mod keys_tests;
 mod mcp;
 mod oidc;
 #[cfg(test)]
@@ -20,7 +23,7 @@ use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
     http::{HeaderValue, header},
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
 };
 use serde_json::json;
 use tower_http::{
@@ -90,8 +93,8 @@ fn router(state: AppState) -> Router {
             "/passkeys/{id}",
             delete(auth::delete_passkey).patch(auth::rename_passkey),
         )
-        .route("/keys", get(auth::list_api_keys).post(auth::create_api_key))
-        .route("/keys/{id}", delete(auth::delete_api_key))
+        .route("/keys", get(keys::list).post(keys::create))
+        .route("/keys/{id}", patch(keys::update).delete(keys::delete))
         .route("/vault", get(vault::info))
         .route("/vault/passkey/start", post(vault::passkey_start))
         .route("/vault/passkey/finish", post(vault::passkey_finish))

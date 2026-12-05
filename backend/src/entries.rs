@@ -14,6 +14,7 @@ use crate::{
     auth::AuthUser,
     db::EntryRow,
     error::{AppError, AppResult},
+    keys::Permissions,
     stats::{self, Summary},
     vault::{self, UserKey},
 };
@@ -155,22 +156,46 @@ fn open(key: &UserKey, user_id: &str, row: EntryRow) -> AppResult<Entry> {
 }
 
 // ---- service functions (shared by REST and MCP) ----
+//
+// Each takes the caller, and applies its permissions (`keys.rs`): days before
+// its history window don't exist for it, fields it may not see are empty, and
+// a write can't touch either.
+
+/// Today on the server, which history windows count from (never the client's
+/// idea of today, which it could move).
+fn server_today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+/// What the caller may see of a stored entry.
+fn shown(perms: &Permissions, mut e: Entry) -> Entry {
+    e.data = perms.redact(e.data);
+    e
+}
 
 pub async fn load_range(
     state: &AppState,
-    user_id: &str,
+    auth: &AuthUser,
     from: NaiveDate,
     to: NaiveDate,
 ) -> AppResult<Vec<Entry>> {
-    let key = vault::key_for(state, user_id).await?;
+    let perms = auth.permissions();
+    let key = vault::key_for(state, &auth.user_id).await?;
+    let from = perms.since(server_today()).map_or(from, |s| from.max(s));
+    if from > to {
+        return Ok(Vec::new());
+    }
     let rows = state
         .db
-        .list_entries(user_id, &from.to_string(), &to.to_string())
+        .list_entries(&auth.user_id, &from.to_string(), &to.to_string())
         .await?;
-    rows.into_iter().map(|r| open(&key, user_id, r)).collect()
+    rows.into_iter()
+        .map(|r| Ok(shown(&perms, open(&key, &auth.user_id, r)?)))
+        .collect()
 }
 
-pub async fn load_one(state: &AppState, user_id: &str, day: NaiveDate) -> AppResult<Option<Entry>> {
+/// The whole stored entry, whatever the caller may see. Never return it.
+async fn load_stored(state: &AppState, user_id: &str, day: NaiveDate) -> AppResult<Option<Entry>> {
     let key = vault::key_for(state, user_id).await?;
     match state.db.get_entry(user_id, &day.to_string()).await? {
         Some(r) => Ok(Some(open(&key, user_id, r)?)),
@@ -178,33 +203,116 @@ pub async fn load_one(state: &AppState, user_id: &str, day: NaiveDate) -> AppRes
     }
 }
 
+pub async fn load_one(
+    state: &AppState,
+    auth: &AuthUser,
+    day: NaiveDate,
+) -> AppResult<Option<Entry>> {
+    let perms = auth.permissions();
+    let stored = load_stored(state, &auth.user_id, day).await?;
+    if !perms.sees_day(day, server_today()) {
+        return Ok(None);
+    }
+    Ok(stored.map(|e| shown(&perms, e)))
+}
+
+/// Refuse a change to a day the caller can't see.
+fn check_day(perms: &Permissions, day: NaiveDate) -> AppResult<()> {
+    if perms.sees_day(day, server_today()) {
+        return Ok(());
+    }
+    Err(AppError::Forbidden(format!(
+        "This API key may only change the last {} days.",
+        perms.history_days.unwrap_or(0)
+    )))
+}
+
+/// Create or replace a day. Fields the caller may not see keep what's stored:
+/// giving one is refused, and leaving it out doesn't clear it.
 pub async fn save(
     state: &AppState,
-    user_id: &str,
+    auth: &AuthUser,
     day: NaiveDate,
-    data: EntryData,
+    mut data: EntryData,
 ) -> AppResult<Entry> {
+    auth.require_write()?;
+    let perms = auth.permissions();
+    check_day(&perms, day)?;
+    if let Some(f) = perms.hidden.iter().find(|f| f.is_set(&data)) {
+        return Err(AppError::Forbidden(format!(
+            "This API key may not change {}.",
+            f.properties().join(", ")
+        )));
+    }
+    if !perms.hidden.is_empty()
+        && let Some(stored) = load_stored(state, &auth.user_id, day).await?
+    {
+        for f in &perms.hidden {
+            f.copy(&stored.data, &mut data);
+        }
+    }
     let data = data.validate()?;
     let key = day.to_string();
-    let sealed = vault::key_for(state, user_id)
+    let sealed = vault::key_for(state, &auth.user_id)
         .await?
         .cipher
-        .encrypt_json(&entry_aad(user_id, &key), &data)?;
-    state.db.upsert_entry(user_id, &key, sealed).await?;
-    load_one(state, user_id, day)
+        .encrypt_json(&entry_aad(&auth.user_id, &key), &data)?;
+    state.db.upsert_entry(&auth.user_id, &key, sealed).await?;
+    load_one(state, auth, day).await?.ok_or(AppError::NotFound)
+}
+
+/// Delete a day. A key that can't see all of it can't delete it.
+pub async fn remove(state: &AppState, auth: &AuthUser, day: NaiveDate) -> AppResult<()> {
+    auth.require_write()?;
+    let perms = auth.permissions();
+    check_day(&perms, day)?;
+    if !perms.hidden.is_empty() {
+        return Err(AppError::Forbidden(
+            "This API key can't see every field, so it can't delete entries.".into(),
+        ));
+    }
+    vault::key_for(state, &auth.user_id).await?;
+    if !state
+        .db
+        .delete_entry(&auth.user_id, &day.to_string())
         .await?
-        .ok_or(AppError::NotFound)
+    {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+/// Every logged day the caller may see, oldest first.
+pub async fn logged_days(state: &AppState, auth: &AuthUser) -> AppResult<Vec<String>> {
+    vault::key_for(state, &auth.user_id).await?;
+    let mut days = state.db.entry_days(&auth.user_id).await?;
+    if let Some(since) = auth.permissions().since(server_today()) {
+        let since = since.to_string();
+        days.retain(|d| *d >= since);
+    }
+    Ok(days)
 }
 
 pub async fn summarize(
     state: &AppState,
-    user_id: &str,
+    auth: &AuthUser,
     from: NaiveDate,
     to: NaiveDate,
     today: NaiveDate,
 ) -> AppResult<Summary> {
-    let entries = load_range(state, user_id, from, to).await?;
-    let days = state.db.entry_days(user_id).await?;
+    let perms = auth.permissions();
+    let from = match perms.since(server_today()) {
+        Some(since) if since > to => {
+            return Err(AppError::Forbidden(format!(
+                "This API key may only read the last {} days.",
+                perms.history_days.unwrap_or(0)
+            )));
+        }
+        Some(since) => from.max(since),
+        None => from,
+    };
+    let entries = load_range(state, auth, from, to).await?;
+    let days = logged_days(state, auth).await?;
     Ok(stats::summarize(&entries, from, to, &days, today))
 }
 
@@ -259,7 +367,7 @@ pub async fn list(
 ) -> AppResult<Json<Vec<Entry>>> {
     let today = today_or(q.today.as_deref())?;
     let (from, to) = resolve_range(q.from.as_deref(), q.to.as_deref(), today)?;
-    Ok(Json(load_range(&state, &auth.user_id, from, to).await?))
+    Ok(Json(load_range(&state, &auth, from, to).await?))
 }
 
 pub async fn get(
@@ -268,7 +376,7 @@ pub async fn get(
     Path(day): Path<String>,
 ) -> AppResult<Json<Entry>> {
     let day = parse_day(&day)?;
-    load_one(&state, &auth.user_id, day)
+    load_one(&state, &auth, day)
         .await?
         .map(Json)
         .ok_or(AppError::NotFound)
@@ -280,9 +388,8 @@ pub async fn put(
     Path(day): Path<String>,
     Json(data): Json<EntryData>,
 ) -> AppResult<Json<Entry>> {
-    auth.require_write()?;
     let day = parse_day(&day)?;
-    Ok(Json(save(&state, &auth.user_id, day, data).await?))
+    Ok(Json(save(&state, &auth, day, data).await?))
 }
 
 pub async fn delete(
@@ -290,22 +397,13 @@ pub async fn delete(
     auth: AuthUser,
     Path(day): Path<String>,
 ) -> AppResult<Json<Value>> {
-    auth.require_write()?;
     let day = parse_day(&day)?;
-    vault::key_for(&state, &auth.user_id).await?;
-    if !state
-        .db
-        .delete_entry(&auth.user_id, &day.to_string())
-        .await?
-    {
-        return Err(AppError::NotFound);
-    }
+    remove(&state, &auth, day).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn days(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Vec<String>>> {
-    vault::key_for(&state, &auth.user_id).await?;
-    Ok(Json(state.db.entry_days(&auth.user_id).await?))
+    Ok(Json(logged_days(&state, &auth).await?))
 }
 
 pub async fn summary(
@@ -315,16 +413,14 @@ pub async fn summary(
 ) -> AppResult<Json<Summary>> {
     let today = today_or(q.today.as_deref())?;
     let (from, to) = resolve_range(q.from.as_deref(), q.to.as_deref(), today)?;
-    Ok(Json(
-        summarize(&state, &auth.user_id, from, to, today).await?,
-    ))
+    Ok(Json(summarize(&state, &auth, from, to, today).await?))
 }
 
 pub async fn export(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Value>> {
     auth.require_session()?;
     let from = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
     let to = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
-    let entries = load_range(&state, &auth.user_id, from, to).await?;
+    let entries = load_range(&state, &auth, from, to).await?;
     Ok(Json(json!({
         "app": "tidemark",
         "exported_at": chrono::Utc::now().to_rfc3339(),

@@ -18,8 +18,10 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Modal, Segmented } from '../components/Controls'
+import { KeyForm } from '../components/KeyForm'
 import { api, type ApiKey, type Passkey, type SsoIdentity, type VaultInfo } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import { describeKey } from '../lib/keys'
 import { startSso, takeSsoNotice } from '../lib/sso'
 import { registerPasskey, vaultWithPasskey } from '../lib/webauthn'
 import { PassphraseForm, RecoveryCode } from './Vault'
@@ -93,8 +95,7 @@ export default function Settings() {
   const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(() => (sso ? takeSsoNotice(sso.provider_name) : null))
   const [newKey, setNewKey] = useState<(ApiKey & { key: string }) | null>(null)
   const [creating, setCreating] = useState(false)
-  const [keyName, setKeyName] = useState('Claude')
-  const [keyScope, setKeyScope] = useState<'read' | 'readwrite'>('read')
+  const [editingKey, setEditingKey] = useState<ApiKey | null>(null)
   const [renaming, setRenaming] = useState<Passkey | null>(null)
   const [vault, setVault] = useState<VaultInfo | null>(null)
   const [settingPassphrase, setSettingPassphrase] = useState(false)
@@ -357,8 +358,9 @@ export default function Settings() {
         </div>
         <p className="subtle" style={{ marginBottom: 10 }}>
           Let an assistant like Claude read your diary to spot patterns and cheer you on. Connect it to the MCP endpoint at{' '}
-          <code>{window.location.origin}/mcp</code> with an API key. Read-only keys can't change anything; read & write keys can log entries
-          when you ask. The same keys work for the REST API under <code>/api/entries</code> and <code>/api/summary</code>.
+          <code>{window.location.origin}/mcp</code> with an API key. Each key has its own limits: read only or read & write, which parts of
+          your entries it sees, and how far back. Every key expires. The same keys and limits apply to the REST API under{' '}
+          <code>/api/entries</code> and <code>/api/summary</code>.
         </p>
         {keys.length === 0 ? (
           <p className="subtle">No keys yet.</p>
@@ -366,14 +368,25 @@ export default function Settings() {
           keys.map((k) => (
             <div className="list-item" key={k.id}>
               <div className="grow">
-                <div className="row" style={{ gap: 8 }}>
+                <div className="row wrap" style={{ gap: 8 }}>
                   <strong>{k.name}</strong>
-                  <span className="badge">{k.scope === 'read' ? 'Read only' : 'Read & write'}</span>
+                  {k.expired && <span className="badge">Expired</span>}
+                  {describeKey(k.permissions).map((d) => (
+                    <span className="badge" key={d}>
+                      {d}
+                    </span>
+                  ))}
                 </div>
                 <div className="subtle">
-                  <code>{k.prefix}…</code> · created {when(k.created_at)} · last used {when(k.last_used_at)}
+                  <code>{k.prefix}…</code> · created {when(k.created_at)} · last used {when(k.last_used_at)} ·{' '}
+                  {k.expires_at == null ? 'never expires' : `${k.expired ? 'expired' : 'expires'} ${when(k.expires_at)}`}
                 </div>
               </div>
+              {!k.expired && (
+                <button className="icon-btn" onClick={() => setEditingKey(k)} aria-label={`Change ${k.name}`}>
+                  <Pencil size={16} />
+                </button>
+              )}
               <button
                 className="icon-btn"
                 onClick={() => confirm(`Revoke key "${k.name}"? Anything using it will stop working.`) && attempt(() => api.deleteApiKey(k.id), 'Key revoked.')}
@@ -412,41 +425,30 @@ export default function Settings() {
 
       {creating && (
         <Modal onClose={() => setCreating(false)}>
-          <form
-            className="stack"
-            onSubmit={(e) => {
-              e.preventDefault()
+          <KeyForm
+            onCancel={() => setCreating(false)}
+            onSubmit={(name, permissions, expiresAt) =>
               attempt(async () => {
-                setNewKey(await api.createApiKey(keyName, keyScope))
+                setNewKey(await api.createApiKey(name, expiresAt, permissions))
                 setCreating(false)
               })
-            }}
-          >
-            <h2>New API key</h2>
-            <label className="field">
-              Name
-              <input className="input" value={keyName} onChange={(e) => setKeyName(e.target.value)} maxLength={64} autoFocus />
-            </label>
-            <div className="field">
-              <span style={{ fontWeight: 600, fontSize: '0.9rem' }}>Access</span>
-              <Segmented
-                value={keyScope}
-                onChange={setKeyScope}
-                options={[
-                  { value: 'read', label: 'Read only' },
-                  { value: 'readwrite', label: 'Read & write' },
-                ]}
-              />
-            </div>
-            <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn btn-ghost" onClick={() => setCreating(false)}>
-                Cancel
-              </button>
-              <button className="btn btn-primary" disabled={!keyName.trim()}>
-                Create key
-              </button>
-            </div>
-          </form>
+            }
+          />
+        </Modal>
+      )}
+
+      {editingKey && (
+        <Modal onClose={() => setEditingKey(null)}>
+          <KeyForm
+            editing={editingKey}
+            onCancel={() => setEditingKey(null)}
+            onSubmit={(name, permissions) =>
+              attempt(async () => {
+                await api.updateApiKey(editingKey.id, name, permissions)
+                setEditingKey(null)
+              }, 'Key updated.')
+            }
+          />
         </Modal>
       )}
 

@@ -124,6 +124,17 @@ const MIGRATIONS: &[(i64, &str)] = &[
     CREATE UNIQUE INDEX unlockers_passkey ON unlockers(passkey_id)
     "#,
     ),
+    // Fine-grained API keys (`keys.rs`): what each key may do, as JSON, and
+    // when it expires. Existing keys keep their access and never expire;
+    // `scope` stays filled for older builds.
+    (
+        4,
+        r#"
+    ALTER TABLE api_keys ADD COLUMN permissions TEXT NOT NULL DEFAULT '{"write":false}';
+    ALTER TABLE api_keys ADD COLUMN expires_at BIGINT;
+    UPDATE api_keys SET permissions = '{"write":true}' WHERE scope = 'readwrite'
+    "#,
+    ),
 ];
 
 fn pg_sql(sqlite: &str) -> String {
@@ -597,51 +608,58 @@ impl Db {
             .bind(now())
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM api_keys WHERE expires_at <= $1")
+            .bind(now() - crate::keys::EXPIRED_KEPT_SECS)
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected())
     }
 
     // ---- api keys ----
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_api_key(
-        &self,
-        id: &str,
-        user_id: &str,
-        name: &str,
-        prefix: &str,
-        key_hash: &str,
-        scope: &str,
-    ) -> Result<()> {
+    pub async fn insert_api_key(&self, k: &NewApiKey<'_>) -> Result<()> {
         sqlx::query(
-            "INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scope, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scope, permissions, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
-        .bind(id)
-        .bind(user_id)
-        .bind(name)
-        .bind(prefix)
-        .bind(key_hash)
-        .bind(scope)
+        .bind(k.id)
+        .bind(k.user_id)
+        .bind(k.name)
+        .bind(k.prefix)
+        .bind(k.key_hash)
+        .bind(k.scope)
+        .bind(k.permissions)
+        .bind(k.expires_at)
         .bind(now())
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
+    pub async fn count_api_keys(&self, user_id: &str) -> Result<i64> {
+        let row = sqlx::query("SELECT COUNT(*) FROM api_keys WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.get(0))
+    }
+
     pub async fn list_api_keys(&self, user_id: &str) -> Result<Vec<ApiKeyRow>> {
-        let rows = sqlx::query(
-            "SELECT id, user_id, name, prefix, scope, created_at, last_used_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC",
-        )
+        let rows = sqlx::query(&format!(
+            "SELECT {API_KEY_COLS} FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC"
+        ))
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(api_key_row).collect())
     }
 
+    /// The key with this hash, unless it has expired.
     pub async fn find_api_key(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
-        let row = sqlx::query(
-            "SELECT id, user_id, name, prefix, scope, created_at, last_used_at FROM api_keys WHERE key_hash = $1",
-        )
+        let row = sqlx::query(&format!(
+            "SELECT {API_KEY_COLS} FROM api_keys WHERE key_hash = $1 AND (expires_at IS NULL OR expires_at > $2)"
+        ))
         .bind(key_hash)
+        .bind(now())
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(api_key_row))
@@ -654,6 +672,27 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn update_api_key(
+        &self,
+        user_id: &str,
+        id: &str,
+        name: &str,
+        scope: &str,
+        permissions: &str,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE api_keys SET name = $1, scope = $2, permissions = $3 WHERE id = $4 AND user_id = $5",
+        )
+        .bind(name)
+        .bind(scope)
+        .bind(permissions)
+        .bind(id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn delete_api_key(&self, user_id: &str, id: &str) -> Result<bool> {
@@ -934,15 +973,19 @@ fn passkey_row(r: AnyRow) -> PasskeyRow {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+const API_KEY_COLS: &str =
+    "id, user_id, name, prefix, permissions, created_at, expires_at, last_used_at";
+
+#[derive(Clone, Debug)]
 pub struct ApiKeyRow {
     pub id: String,
-    #[serde(skip)]
     pub user_id: String,
     pub name: String,
     pub prefix: String,
-    pub scope: String,
+    /// JSON, read with `keys::Permissions::parse`.
+    pub permissions: String,
     pub created_at: i64,
+    pub expires_at: Option<i64>,
     pub last_used_at: Option<i64>,
 }
 
@@ -952,10 +995,23 @@ fn api_key_row(r: AnyRow) -> ApiKeyRow {
         user_id: r.get(1),
         name: r.get(2),
         prefix: r.get(3),
-        scope: r.get(4),
+        permissions: r.get(4),
         created_at: r.get(5),
-        last_used_at: r.get(6),
+        expires_at: r.get(6),
+        last_used_at: r.get(7),
     }
+}
+
+pub struct NewApiKey<'a> {
+    pub id: &'a str,
+    pub user_id: &'a str,
+    pub name: &'a str,
+    pub prefix: &'a str,
+    pub key_hash: &'a str,
+    /// `read` or `readwrite`, for older builds.
+    pub scope: &'a str,
+    pub permissions: &'a str,
+    pub expires_at: i64,
 }
 
 /// A wrapped copy of a user's data key. `wrapped` is already sealed.

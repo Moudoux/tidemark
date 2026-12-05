@@ -122,13 +122,28 @@ export interface Passkey {
   last_used_at: number | null
 }
 
+/** A part of an entry an API key can be denied. The mood is always visible. */
+export type KeyField = 'scales' | 'sleep' | 'emotions' | 'activities' | 'highlight' | 'gratitude' | 'journal'
+
+export interface KeyPermissions {
+  /** Log, change and delete entries. */
+  write: boolean
+  /** Fields it may neither see nor change. */
+  hidden: KeyField[]
+  /** How many days back it may see, today included; null for all. */
+  history_days: number | null
+}
+
 export interface ApiKey {
   id: string
   name: string
   prefix: string
-  scope: 'read' | 'readwrite'
+  permissions: KeyPermissions
   created_at: number
+  /** null only for keys made before keys had to expire. */
+  expires_at: number | null
   last_used_at: number | null
+  expired: boolean
 }
 
 export class ApiError extends Error {
@@ -217,7 +232,9 @@ export const api = {
   resetVault: (confirm: string) => request<VaultResult>('POST', '/vault/reset', { confirm }),
 
   apiKeys: () => request<ApiKey[]>('GET', '/keys'),
-  createApiKey: (name: string, scope: 'read' | 'readwrite') =>
-    request<ApiKey & { key: string }>('POST', '/keys', { name, scope }),
-  deleteApiKey: (id: string) => request('DELETE', `/keys/${id}`),
+  createApiKey: (name: string, expires_at: number, permissions: KeyPermissions) =>
+    request<ApiKey & { key: string }>('POST', '/keys', { name, expires_at, permissions }),
+  updateApiKey: (id: string, name: string, permissions: KeyPermissions) =>
+    request('PATCH', `/keys/${encodeURIComponent(id)}`, { name, permissions }),
+  deleteApiKey: (id: string) => request('DELETE', `/keys/${encodeURIComponent(id)}`),
 }
