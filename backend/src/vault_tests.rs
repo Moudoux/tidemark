@@ -837,7 +837,10 @@ async fn new_databases_can_be_opened_by_several_instances() {
     let dir = std::env::temp_dir().join(format!("tidemark-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let url = crate::oidc_tests::fresh_database(&dir).await;
-    // Everything up to the last migration but one, then two at once.
+    // Everything up to the last migration but one, then several at once. Opened
+    // again first: SQLite can't drop a column over a connection that read the
+    // schema before the column was added, and the pool may still hold one.
+    Db::connect(&url).await.unwrap().pool.close().await;
     let db = Db::connect(&url).await.unwrap();
     sqlx::query("DELETE FROM schema_migrations WHERE version = 6")
         .execute(&db.pool)
