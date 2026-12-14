@@ -1,13 +1,14 @@
 //! End-to-end tests for per-user data keys (`vault.rs`), through the real router.
-//! The passkey (PRF) path needs a real authenticator and is tested by hand;
-//! it shares wrapping, unwrapping and unlocking with the paths tested here.
+//! Passkeys are played by `soft_passkey.rs`; real authenticators and browsers
+//! are tested by hand.
 
 use axum::http::{StatusCode, header};
 use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    oidc_tests::{Harness, TEST_PASSPHRASE, get_with, harness, mcp, put_entry, rw_key},
+    oidc_tests::{Harness, ORIGIN, TEST_PASSPHRASE, get_with, harness, mcp, put_entry, rw_key},
+    soft_passkey::SoftPasskey,
     vault::Keyring,
 };
 
@@ -33,6 +34,75 @@ fn restart(h: &mut Harness) {
 
 async fn vault_state(h: &Harness, session: &str) -> Value {
     h.get("/api/auth/status", Some(session)).await.body["vault"].clone()
+}
+
+/// Create a passkey for the signed-in user, through the real endpoints.
+async fn register(h: &Harness, session: &str, id: &str) -> SoftPasskey {
+    let mut key = SoftPasskey::new(id.as_bytes());
+    let r = h
+        .post("/api/auth/register/start", json!({}), Some(session))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(r.body["options"]["publicKey"]["extensions"]["prf"].is_object());
+    let body = json!({
+        "challenge_id": r.body["challenge_id"],
+        "credential": key.create(&r.body["options"], ORIGIN),
+        "name": id,
+    });
+    let r = h
+        .post("/api/auth/register/finish", body, Some(session))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["passkey_id"], key.id());
+    key
+}
+
+/// Start a vault ceremony and answer it with `key`, as the browser would:
+/// the body for `/api/vault/passkey/finish`.
+async fn answer(h: &Harness, session: &str, key: &SoftPasskey, enrol: bool) -> Value {
+    let body = if enrol {
+        json!({ "passkey_id": key.id() })
+    } else {
+        json!({})
+    };
+    let r = h
+        .post("/api/vault/passkey/start", body, Some(session))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let options = &r.body["options"];
+    let prf = &options["publicKey"]["extensions"]["prf"];
+    let salt = if enrol {
+        &prf["eval"]["first"]
+    } else {
+        &prf["evalByCredential"][key.id()]["first"]
+    };
+    json!({
+        "challenge_id": r.body["challenge_id"],
+        "credential": key.get(options, ORIGIN),
+        "prf": key.prf(salt.as_str().unwrap()),
+    })
+}
+
+async fn finish(h: &Harness, session: &str, body: Value) -> crate::oidc_tests::Reply {
+    h.post("/api/vault/passkey/finish", body, Some(session))
+        .await
+}
+
+#[tokio::test]
+async fn a_passkey_sets_up_and_unlocks() {
+    let mut h = harness().await;
+    let (_, s) = user_with_session(&h, "a").await;
+    let key = register(&h, &s, "key-one").await;
+    let r = finish(&h, &s, answer(&h, &s, &key, true).await).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["recovery_code"].as_str().unwrap().len(), 39);
+    put_entry(&h, cookie(&s), DAY, "by passkey").await;
+
+    restart(&mut h);
+    let r = finish(&h, &s, answer(&h, &s, &key, false).await).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let got = get_with(&h, cookie(&s), &format!("/api/entries/{DAY}")).await;
+    assert_eq!(got.body["journal"], "by passkey");
 }
 
 #[tokio::test]

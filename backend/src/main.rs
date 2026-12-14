@@ -2,6 +2,8 @@ mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod auth;
+#[cfg(test)]
+mod compat_tests;
 mod config;
 mod crypto;
 mod db;
@@ -14,6 +16,8 @@ mod mcp;
 mod oidc;
 #[cfg(test)]
 mod oidc_tests;
+#[cfg(test)]
+mod soft_passkey;
 mod stats;
 mod throttle;
 mod vault;
