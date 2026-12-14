@@ -20,7 +20,6 @@ use openidconnect::{
         CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
     },
 };
-use rand::RngCore;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -77,14 +76,13 @@ struct Mock {
 }
 
 fn ed25519_pem() -> String {
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let seed = crate::crypto::random_secret::<32>();
     // PKCS#8 wrapper for a raw Ed25519 private key (RFC 8410).
     let mut der = vec![
         0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
         0x20,
     ];
-    der.extend_from_slice(&seed);
+    der.extend_from_slice(seed.as_ref());
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
     format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n")
 }

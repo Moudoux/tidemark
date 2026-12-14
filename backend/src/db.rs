@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use sqlx::{
-    AnyPool, Executor, Row,
+    AnyPool, AssertSqlSafe, Executor, Row,
     any::{AnyPoolOptions, AnyRow},
 };
 
@@ -241,7 +241,8 @@ impl Db {
             };
             let mut tx = self.pool.begin().await?;
             for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                tx.execute(stmt)
+                // Safe: our own migrations, nothing from outside.
+                tx.execute(AssertSqlSafe(stmt))
                     .await
                     .with_context(|| format!("migration {version}"))?;
             }
@@ -669,9 +670,9 @@ impl Db {
     }
 
     pub async fn list_api_keys(&self, user_id: &str) -> Result<Vec<ApiKeyRow>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT {API_KEY_COLS} FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC"
-        ))
+        )))
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
@@ -680,9 +681,9 @@ impl Db {
 
     /// The key with this hash, unless it has expired.
     pub async fn find_api_key(&self, key_hash: &str) -> Result<Option<ApiKeyRow>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT {API_KEY_COLS} FROM api_keys WHERE key_hash = $1 AND (expires_at IS NULL OR expires_at > $2)"
-        ))
+        )))
         .bind(key_hash)
         .bind(now())
         .fetch_optional(&self.pool)

@@ -13,11 +13,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use argon2::Argon2;
 use base64::Engine;
 use chacha20poly1305::{
-    AeadCore, XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit, OsRng, Payload},
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
 };
 use hkdf::Hkdf;
-use rand::RngCore;
+use rand::{TryRng, rngs::SysRng};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -59,7 +59,9 @@ impl Cipher {
     }
 
     pub fn encrypt(&self, aad: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let mut nonce = [0u8; NONCE_LEN];
+        fill_random(&mut nonce);
+        let nonce = XNonce::from(nonce);
         let ct = self
             .aead
             .encrypt(
@@ -84,10 +86,11 @@ impl Cipher {
         if sealed[0] != VERSION {
             bail!("unknown ciphertext version {}", sealed[0]);
         }
-        let nonce = XNonce::from_slice(&sealed[1..1 + NONCE_LEN]);
+        let nonce = XNonce::try_from(&sealed[1..1 + NONCE_LEN])
+            .map_err(|_| anyhow!("ciphertext too short"))?;
         self.aead
             .decrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: &sealed[1 + NONCE_LEN..],
                     aad: aad.as_bytes(),
@@ -113,10 +116,17 @@ impl Cipher {
 // Key derivation for per-user data keys (see docs/encryption-design.md)
 // ---------------------------------------------------------------------------
 
+/// Fill `buf` from the operating system's random number generator.
+fn fill_random(buf: &mut [u8]) {
+    SysRng
+        .try_fill_bytes(buf)
+        .expect("the OS random number generator works");
+}
+
 /// `N` random bytes from the OS, wiped when dropped.
 pub fn random_secret<const N: usize>() -> Zeroizing<[u8; N]> {
     let mut buf = Zeroizing::new([0u8; N]);
-    rand::rngs::OsRng.fill_bytes(buf.as_mut());
+    fill_random(buf.as_mut());
     buf
 }
 
@@ -251,7 +261,7 @@ pub fn decode_recovery_code(code: &str) -> Option<Zeroizing<[u8; 20]>> {
 /// A random, URL-safe token with `bytes` bytes of entropy.
 pub fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_random(&mut buf);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -284,7 +294,7 @@ pub fn generate_key_file(path: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let mut key = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
+    fill_random(&mut key);
     let encoded = base64::engine::general_purpose::STANDARD.encode(key);
 
     let mut opts = fs::OpenOptions::new();

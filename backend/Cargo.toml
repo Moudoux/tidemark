@@ -5,21 +5,23 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
-argon2 = "0.5"
+# `zeroize` wipes keys from memory. It's off by default in both argon2 and
+# chacha20poly1305 (which always did it before 0.11).
+argon2 = { version = "0.6", features = ["zeroize"] }
 axum = "0.8"
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 base64 = "0.23.1"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
 hex = "0.4.3"
-hkdf = "0.12"
+hkdf = "0.13"
 libc = "0.2"
 openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "rustls-tls"] }
-rand = "0.8"
+rand = "0.10"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "tls-rustls", "migrate"] }
+serde_json = "1.0.157"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "tls-rustls", "migrate"] }
 thiserror = "2.0.21"
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
