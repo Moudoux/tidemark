@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::throttle::TrustedProxies;
 
@@ -156,6 +157,26 @@ fn var_or_file(name: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Whether the group or anyone else can read the file.
+#[cfg(unix)]
+fn readable_by_others(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+}
+
+/// Only a warning: some setups mount secrets group-readable on purpose.
+fn warn_if_shared(path: &str) {
+    #[cfg(unix)]
+    if readable_by_others(path) {
+        tracing::warn!(
+            "the server key file {path} is accessible by its group or other users; \
+             restrict it to the user Tidemark runs as (chmod 400)"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let rp_origin: Url = var("TIDEMARK_RP_ORIGIN")
@@ -222,8 +243,13 @@ impl Config {
         )
     }
 
-    pub fn encryption_key() -> Result<String> {
-        var_or_file("TIDEMARK_ENCRYPTION_KEY")?.context(
+    pub fn encryption_key() -> Result<Zeroizing<String>> {
+        if var("TIDEMARK_ENCRYPTION_KEY").is_none()
+            && let Some(path) = var("TIDEMARK_ENCRYPTION_KEY_FILE")
+        {
+            warn_if_shared(&path);
+        }
+        var_or_file("TIDEMARK_ENCRYPTION_KEY")?.map(Zeroizing::new).context(
             "No encryption key configured. Set TIDEMARK_ENCRYPTION_KEY_FILE to a file containing a \
              32-byte base64 key (create one with `tidemark gen-key <path>`), or TIDEMARK_ENCRYPTION_KEY.",
         )
@@ -240,6 +266,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn notices_key_files_others_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = env::temp_dir().join(format!("tidemark-mode-{}", uuid::Uuid::new_v4()));
+        fs::write(&path, "x").unwrap();
+        let p = path.to_str().unwrap();
+        for (mode, shared) in [(0o400, false), (0o600, false), (0o440, true), (0o644, true)] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(readable_by_others(p), shared, "{mode:o}");
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(!readable_by_others(p));
+    }
 
     #[test]
     fn scopes_default_and_always_openid() {

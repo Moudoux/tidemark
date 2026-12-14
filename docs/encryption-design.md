@@ -12,6 +12,8 @@ before that section is written to be reused in other projects.
 **Protects against** an attacker who gets the data at rest: a stolen SSD or SD
 card, a copied database file, a leaked Postgres dump, a backup. This includes
 everything on the server's disk, including the server's own config and key files.
+If the copy doesn't include the server key file, even guessing a weak passphrase
+is impossible (see "The server key").
 
 **Does not protect against**
 
@@ -20,8 +22,9 @@ everything on the server's disk, including the server's own config and key files
   is in memory. This includes a malicious update to the app itself.
 - Someone who knows a user's passphrase or recovery code, or holds one of their
   passkeys and can pass its user verification (PIN or biometrics).
-- Weak passphrases. The passphrase is stretched with Argon2id, but an attacker
-  with the disk can guess offline for as long as they like.
+- Weak passphrases, against an attacker with the whole disk. The passphrase is
+  stretched with Argon2id, but with the server key file in hand they can guess
+  offline for as long as they like.
 - Metadata that the app keeps in the clear (see "What stays readable").
 
 **Non-goals**: end-to-end encryption. The server sees plaintext while unlocked
@@ -37,7 +40,7 @@ assistant) keep working.
                                                 │        or recovery code
                                                 ▼
                          KEK = derive(secret, unlocker.salt)
-                         DEK = AEAD-open(KEK, unlocker.wrapped)
+                         DEK = AEAD-open(KEK, AEAD-open(server key, unlocker.wrapped))
                                                 │
                                                 ▼
                         keyring[user_id] = DEK   (memory only, until restart)
@@ -49,8 +52,10 @@ assistant) keep working.
 - Every user has one random **data key (DEK)**. It encrypts all of that user's
   private data. It is never stored in the clear.
 - The DEK is stored several times, each time **wrapped** (encrypted) by a
-  **key-encryption key (KEK)** derived from something only the user has. Each
-  wrapped copy is an **unlocker**.
+  **key-encryption key (KEK)** derived from something only the user has, and
+  then sealed again with the **server key**. Each wrapped copy is an
+  **unlocker**. Opening one takes both the user's secret and the server's key
+  file.
 - **Signing in and unlocking are separate.** Signing in proves who you are and
   can use anything (OIDC, a passkey, a one-time link). Unlocking produces the
   KEK. The identity provider never holds anything that can decrypt data.
@@ -66,19 +71,28 @@ assistant) keep working.
 | --- | --- | --- |
 | DEK | 32 random bytes, one per user | Memory only (the keyring), and wrapped in each unlocker |
 | KEK | 32 bytes derived per unlocker from the user's secret | Never stored; derived during an unlock, then dropped |
-| Unlocker | `{kind, salt, params, wrapped = AEAD(KEK, DEK)}` | Database |
-| Server key | The app's existing key file | Disk. Only protects metadata against leaks of the database alone (see below) |
+| Unlocker | `{kind, salt, params, wrapped = AEAD(server key, AEAD(KEK, DEK))}` | Database |
+| Server key | The app's existing key file | Disk, and a separate backup. Needed for every unlock; protects against leaks of the database alone (see below) |
 
 AEAD everywhere is XChaCha20-Poly1305 with a random 24-byte nonce. The stored
 format is `[version = 1][nonce: 24][ciphertext + 16-byte tag]`.
 
-Wrapping uses associated data `dek:v1:<user_id>:<unlocker_id>`, so a wrapped DEK
-can't be moved to another user or another unlocker row.
+Both layers of wrapping use associated data `dek:v1:<user_id>:<unlocker_id>`, so
+a wrapped DEK can't be moved to another user or another unlocker row.
 
 ## Unlock methods
 
 Every user has a recovery code plus at least one passkey or passphrase unlocker.
-The app refuses to remove the last passkey or passphrase unlocker.
+The app refuses to remove the last passkey or passphrase unlocker. That's checked
+in the same transaction as the delete, after taking the user's row lock, so two
+removals at once can't each count on the other one staying. Deleting a passkey
+goes through the same check.
+
+An unlock that goes wrong counts as an attempt, whichever method it used. After 5
+the user gets one attempt every 30 seconds until they succeed. An attempt is
+checked and counted in one step before any work is done, so sending many at once
+doesn't help. This only slows down someone with a stolen session; it has no
+bearing on offline guessing.
 
 ### 1. Passkey with the PRF extension (preferred)
 
@@ -109,6 +123,11 @@ On a new passkey that's two touches: one to create it, one to evaluate PRF. Some
 authenticators can return PRF results during creation, but not all do, so this
 design always uses a separate authentication. That keeps one code path.
 
+If the second touch fails or the passkey has no PRF, the passkey that was just
+made is no use for unlocking. The web app removes it again, unless passkeys are
+also used to sign in (`TIDEMARK_PASSKEY_LOGIN`, on by default): then it stays,
+and the user is told it only signs in.
+
 **Unlock**: the server starts an authentication listing only the user's passkeys
 that have PRF unlockers, with `extensions.prf.evalByCredential = { <credential
 id>: { first: <that unlocker's salt> } }`. It verifies the assertion, finds the
@@ -119,6 +138,15 @@ credential, one used with user verification and one without, so the same salt
 gives different outputs depending on whether the PIN or biometric was checked.
 Tidemark's passkey ceremonies always set `userVerification: "required"`, so
 enrolment and unlock agree.
+
+**Ceremonies in progress** (the challenges) are kept in memory for 5 minutes. A
+ceremony works once, and only for the user who started it; trying to finish
+someone else's leaves it alone. Each user has at most 8 (the oldest goes), and
+past 1000 in all new ones are refused. Visitors who haven't signed in (passkey
+sign-in, first-run setup) have their own pool, so they can't use up signed-in
+users' room. When that pool (10,000) is full, the client address with the most
+ceremonies loses its oldest, so a flood pushes out itself and not others. As for
+throttling, that needs `TIDEMARK_TRUSTED_PROXIES` behind a reverse proxy.
 
 **Why the PRF output can be trusted even though it isn't signed**: the assertion
 signature doesn't cover client extension results, so a browser could lie about
@@ -134,15 +162,16 @@ password managers acting as the passkey provider).
 
 - `salt`: 16 random bytes. `params`: Argon2id `m=65536 KiB, t=3, p=1`, stored
   with the unlocker so it can be raised later without breaking old unlockers.
+  Stored values over 256 MiB, 16 passes or 4 lanes are refused, so a tampered
+  row can't exhaust the server.
 - `KEK = HKDF-SHA256(ikm = Argon2id(passphrase, salt, params), salt = salt,
   info = "tidemark/kek/v1/passphrase")`.
 - At least 12 characters, enforced on the server. The UI suggests four or more
   random words.
 - Argon2 runs on a blocking thread, one at a time server-wide, so a flood of
-  attempts can't use up the server's memory. After 5 failed passphrase or
-  recovery attempts, the user gets one attempt every 30 seconds until they
-  succeed. These limits only slow down someone with a stolen session; offline
-  guessing against a stolen disk is limited by Argon2 alone.
+  attempts can't use up the server's memory. The run itself holds its turn, so
+  it keeps it even when the request is dropped. Offline guessing against a
+  stolen disk that includes the server key is limited by Argon2 alone.
 
 ### 3. Recovery code (always present)
 
@@ -188,6 +217,12 @@ too.
 **Lock now** removes the user's DEK from the keyring. **Restart** empties the
 keyring for everyone.
 
+**Overlaps.** Per user, setting up, unlocking, locking, erasing, and adding or
+replacing unlockers take turns, and so do writes of entries. An unlock checks,
+in its turn, that its unlocker still exists. So an unlock or a write that was
+under way during a reset can't leave the erased key in memory, or data sealed
+with it.
+
 **Lost every method.** The data can't be recovered, by design. The unlock screen
 offers "erase my diary and start over": after typing their username, the user's
 encrypted data, unlockers and vault are deleted, and they go back to setup. No
@@ -207,14 +242,15 @@ CREATE TABLE unlockers (
     passkey_id   TEXT REFERENCES passkeys(id) ON DELETE CASCADE,  -- prf only
     salt         BLOB NOT NULL,
     params       TEXT,                     -- Argon2 parameters, passphrase only
-    wrapped      BLOB NOT NULL,            -- AEAD(KEK, DEK)
+    wrapped      BLOB NOT NULL,            -- AEAD(server key, AEAD(KEK, DEK))
     created_at   BIGINT NOT NULL,
-    last_used_at BIGINT
+    last_used_at BIGINT,
+    wrap_format  BIGINT NOT NULL DEFAULT 1 -- 2: both layers; 1: from before the outer one
 );
 ```
 
 None of this is secret on its own: a salt and a wrapped DEK are useless without
-the authenticator, passphrase or code.
+the server key *and* the authenticator, passphrase or code.
 
 ## What stays readable
 
@@ -229,11 +265,32 @@ counts, names of fields written, errors), which are sealed with
 `aad = "activity:<user>:<key>:<row id>"`. A call made while the user is locked
 keeps no details, since there is no DEK to seal them with.
 
-Why keep a server key at all? It still protects that metadata when only the
-database leaks (a Postgres dump, a database backup stored without the key
-file), and the sign-in flow needs some secrets before any user has unlocked
-(the OIDC flow cookie, stored passkeys). Against a stolen disk it adds nothing;
-the DEK is what protects the data.
+## The server key
+
+The server key is a file on the server. It does two jobs:
+
+- It seals what the app needs before any user has unlocked: stored passkeys,
+  linked accounts' emails and the OIDC flow cookie.
+- It seals every wrapped DEK a second time.
+
+So when only the database leaks (a Postgres dump, a database backup stored
+without the key file), the attacker can read neither that metadata nor even try
+passphrases: without the server key there's nothing to test a guess against.
+
+Against a stolen disk that includes the key file it adds nothing. There, the
+DEK, and the user's secret that wraps it, are what protect the data.
+
+**It's needed for every unlock**, by passkey, passphrase *and recovery code*.
+Losing the file means losing every diary, so keep a backup, separate from the
+database's backups (together they're the same as a stolen disk).
+
+At startup the app opens a small sealed value in the database (`meta.key_check`)
+and refuses to start if the key is the wrong one. If that value is missing but
+the database already has data sealed with the server key, the key has to open
+some of it before a new check value is stored.
+
+`tidemark gen-key` makes the file readable only by its owner (0400). The app
+warns at startup if its group or others can read it.
 
 ## Operational notes
 
@@ -242,14 +299,20 @@ the DEK is what protects the data.
 - **Core dumps**: the process marks itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`),
   which also stops other processes of the same user from reading its memory
   through `/proc`.
-- **Zeroisation**: DEKs and KEKs live in `Zeroizing` buffers and are wiped on
-  drop. This is best effort: the AEAD library and allocator may leave copies.
+- **Zeroisation**: keys, PRF outputs, passphrases, recovery codes and decrypted
+  data live in `Zeroizing` buffers and are wiped on drop. The AEAD crate wipes
+  its own copy of the key only with its `zeroize` feature (off by default since
+  `chacha20poly1305` 0.11). This is best effort: request bodies, parsed entries
+  and the allocator may leave copies.
 - **Logs**: never log PRF outputs, passphrases, recovery codes or keys. Request
   bodies of the unlock endpoints must not reach access logs.
 - **Restarts**: plan for them. Every user has to unlock again after an update or
   a power cut, and their API keys and MCP stop working until they do.
-- **Backups**: back up the database as before. A backup is now safe to store
-  anywhere, as long as users keep their recovery codes.
+- **Backups**: back up the database as before, and the server key file once,
+  somewhere else. Without the key file a database backup is unreadable to
+  anyone, including you. Database backups from before the server key's layer
+  was added don't have that protection: a weak passphrase can be guessed from
+  those, so delete them once you have newer ones.
 
 ## Running in a container
 
@@ -334,23 +397,28 @@ with a clear message.
 4. Put `extensions: { prf: {} }` on passkey creation.
 5. Implement the three unlockers with the exact derivations above, using a
    distinct HKDF `info` string per app (e.g. `myapp/kek/v1/prf`).
-6. Bind every wrapped DEK to `(user_id, unlocker_id)` with associated data, and
-   every data row to its owner and key fields.
+6. Bind every wrapped DEK to `(user_id, unlocker_id)` with associated data, in
+   both layers, and every data row to its owner and key fields.
 7. Make setup atomic, including migration of old data.
 8. Gate the UI: signed in plus locked shows the unlock screen; signed in plus no
    vault shows setup; recovery codes are shown once and must be acknowledged.
-9. Throttle passphrase and recovery attempts, and limit concurrent Argon2 runs.
+9. Throttle every kind of unlock attempt, counting it before the work starts,
+   and limit concurrent Argon2 runs.
 10. Turn off core dumps and document the swap advice. In a container, apply the
     settings in "Running in a container".
 
 ## In Tidemark
 
-- `backend/src/vault.rs`: the keyring, the unlockers, the vault endpoints and
-  attempt throttling.
+- `backend/src/vault.rs`: the keyring, the unlockers, the vault endpoints,
+  attempt throttling and the upgrade to two layers.
+- `backend/src/auth.rs`: passkey ceremonies in progress.
 - `backend/src/crypto.rs`: `Cipher` (AEAD), HKDF/Argon2 KEK derivation and
   recovery-code encoding.
-- `backend/src/db.rs`: migration 3 (`vaults`, `unlockers`) and the atomic
-  `create_vault` with re-encryption of existing entries.
+- `backend/src/db.rs`: migrations 3 (`vaults`, `unlockers`) and 6
+  (`wrap_format`), the atomic `create_vault` with re-encryption of existing
+  entries, and the checked removals.
+- `backend/src/compat_tests.rs`: data sealed by an older version, which every
+  later one must open.
 - `backend/src/entries.rs`: entries use the user's DEK from the keyring.
 - `frontend/src/pages/Vault.tsx`: the setup and unlock screens.
   `frontend/src/lib/webauthn.ts`: PRF on create and get.
@@ -376,5 +444,19 @@ browser sessions.
 
 **Upgrading an existing install**: nothing changes until each user signs in.
 Each user then sets up unlocking, and their entries are re-encrypted under their
-own key during setup. Keep `TIDEMARK_ENCRYPTION_KEY` (it still seals metadata
-and is needed to read entries that haven't been migrated yet).
+own key during setup. Keep `TIDEMARK_ENCRYPTION_KEY`: every unlock needs it.
+
+**Upgrading from a version without the server key's layer** (`wrap_format` 1):
+the first start, after checking the server key, seals every wrapped DEK with it.
+That happens in one transaction: each new value is read back and has to open to
+the old one, or nothing changes and the app doesn't start. Starting again, or
+two instances at once, does it only once. Nobody has to do anything, and
+existing passkeys, passphrases and recovery codes keep working. From then on:
+
+- **Back up the server key file** if you haven't. Until this version, a recovery
+  code or passphrase was enough to open a diary; now the key file is needed too.
+- **Going back to an older version doesn't work.** It would start, but answer
+  every unlock with "that passphrase isn't right" (or the same for a recovery
+  code or passkey). Nothing is lost: start the newer version again, and don't
+  use "erase my diary". To be able to go back, copy the database before
+  upgrading.

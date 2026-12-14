@@ -4,20 +4,23 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use axum::{
     Json,
-    extract::{FromRequestParts, Path, State},
+    extract::{ConnectInfo, Extension, FromRequestParts, Path, State},
     http::{HeaderMap, Method, header, request::Parts},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
@@ -27,6 +30,7 @@ use crate::{
     db::{self, User},
     error::{AppError, AppResult},
     keys::Permissions,
+    throttle,
 };
 
 pub const SESSION_COOKIE: &str = "tidemark_session";
@@ -46,36 +50,133 @@ pub enum Ceremony {
     Login(DiscoverableAuthentication),
     /// Enrolling or unlocking with a passkey's PRF output (see `vault.rs`).
     Vault {
-        user_id: String,
         purpose: crate::vault::PasskeyPurpose,
         state: PasskeyAuthentication,
     },
 }
 
+/// Who started a ceremony; only they can finish it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Owner {
+    /// A signed-in user.
+    User(String),
+    /// Someone signing in or setting up the first account, from this client.
+    Visitor(IpAddr),
+}
+
+/// Ceremonies in progress per user; the oldest goes first.
+const MAX_PER_USER: usize = 8;
+/// Signed-in users' ceremonies in all; past it, new ones are refused.
+const MAX_USERS: usize = 1000;
+/// Visitors' ceremonies in all, counted apart so that they can't take up
+/// signed-in users' room. Past it, the client with the most loses its oldest:
+/// a flood pushes out itself, and can't keep anyone from signing in.
+const MAX_VISITORS: usize = 10_000;
+
+struct Pending {
+    /// Order of creation.
+    seq: u64,
+    started: Instant,
+    owner: Owner,
+    ceremony: Ceremony,
+}
+
 #[derive(Clone, Default)]
-pub struct Ceremonies(Arc<Mutex<HashMap<String, (Instant, Ceremony)>>>);
+pub struct Ceremonies {
+    users: Arc<Mutex<HashMap<String, Pending>>>,
+    visitors: Arc<Mutex<HashMap<String, Pending>>>,
+    seq: Arc<AtomicU64>,
+}
 
-impl Ceremonies {
-    pub(crate) async fn put(&self, c: Ceremony) -> String {
-        let id = crypto::random_token(24);
-        let mut map = self.0.lock().await;
-        map.retain(|_, (t, _)| t.elapsed() < CEREMONY_TTL);
-        // Bound memory against challenge spam.
-        if map.len() > 1000 {
-            map.clear();
-        }
-        map.insert(id.clone(), (Instant::now(), c));
-        id
-    }
-
-    pub(crate) async fn take(&self, id: &str) -> Option<Ceremony> {
-        let mut map = self.0.lock().await;
-        match map.remove(id) {
-            Some((t, c)) if t.elapsed() < CEREMONY_TTL => Some(c),
-            _ => None,
-        }
+/// Drop `owner`'s oldest ceremony.
+fn drop_oldest(map: &mut HashMap<String, Pending>, owner: &Owner) {
+    let oldest = map
+        .iter()
+        .filter(|(_, p)| &p.owner == owner)
+        .min_by_key(|(_, p)| p.seq)
+        .map(|(id, _)| id.clone());
+    if let Some(id) = oldest {
+        map.remove(&id);
     }
 }
+
+impl Ceremonies {
+    fn pool(&self, owner: &Owner) -> &Mutex<HashMap<String, Pending>> {
+        match owner {
+            Owner::User(_) => &self.users,
+            Owner::Visitor(_) => &self.visitors,
+        }
+    }
+
+    pub(crate) fn put(&self, owner: Owner, ceremony: Ceremony) -> AppResult<String> {
+        let id = crypto::random_token(24);
+        let mut map = self.pool(&owner).lock().unwrap();
+        map.retain(|_, p| p.started.elapsed() < CEREMONY_TTL);
+        match &owner {
+            Owner::User(_) => {
+                if map.values().filter(|p| p.owner == owner).count() >= MAX_PER_USER {
+                    drop_oldest(&mut map, &owner);
+                }
+                if map.len() >= MAX_USERS {
+                    return Err(AppError::TooManyRequests(
+                        "Too many passkey requests are in progress. Try again in a few minutes."
+                            .into(),
+                    ));
+                }
+            }
+            Owner::Visitor(_) if map.len() >= MAX_VISITORS => {
+                let mut counts: HashMap<&Owner, usize> = HashMap::new();
+                for p in map.values() {
+                    *counts.entry(&p.owner).or_default() += 1;
+                }
+                let most = counts.into_iter().max_by_key(|(_, n)| *n);
+                if let Some(most) = most.map(|(o, _)| o.clone()) {
+                    drop_oldest(&mut map, &most);
+                }
+            }
+            Owner::Visitor(_) => {}
+        }
+        map.insert(
+            id.clone(),
+            Pending {
+                seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                started: Instant::now(),
+                owner,
+                ceremony,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Takes the user's ceremony if it exists and is fresh, once. Someone
+    /// else's is left for its owner.
+    pub(crate) fn take_user(&self, user_id: &str, id: &str) -> Option<Ceremony> {
+        let mut map = self.users.lock().unwrap();
+        if !matches!(&map.get(id)?.owner, Owner::User(u) if u == user_id) {
+            return None;
+        }
+        let p = map.remove(id)?;
+        (p.started.elapsed() < CEREMONY_TTL).then_some(p.ceremony)
+    }
+
+    /// Takes a visitor's ceremony, once. The random ID is what proves it's
+    /// theirs: their address may change while they touch the passkey.
+    pub(crate) fn take_visitor(&self, id: &str) -> Option<Ceremony> {
+        let p = self.visitors.lock().unwrap().remove(id)?;
+        (p.started.elapsed() < CEREMONY_TTL).then_some(p.ceremony)
+    }
+}
+
+/// The client a visitor's ceremonies are counted under: its address, as for
+/// throttling. Without a TCP peer (in-process tests) everyone shares one.
+fn visitor(state: &AppState, peer: Option<SocketAddr>, headers: &HeaderMap) -> Owner {
+    let ip = throttle::client_ip(peer.map(|p| p.ip()), headers, &state.config.trusted_proxies);
+    Owner::Visitor(throttle::bucket_key(
+        ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    ))
+}
+
+type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
 
 pub fn build_webauthn(cfg: &crate::config::Config) -> anyhow::Result<Webauthn> {
     let mut b = WebauthnBuilder::new(&cfg.rp_id, &cfg.rp_origin)?.rp_name(&cfg.rp_name);
@@ -386,35 +487,12 @@ pub(crate) fn check_setup_token(state: &AppState, given: Option<&str>) -> AppRes
     Ok(())
 }
 
-/// The ways a user can currently sign in, to refuse changes that would lock them out.
-pub(crate) struct SignInMethods {
-    pub passkeys: usize,
-    pub sso: usize,
-}
-
-impl SignInMethods {
-    pub fn total(&self) -> usize {
-        self.passkeys + self.sso
+/// What counts as a way to sign in, to refuse changes that would lock a user out.
+pub(crate) fn sign_in_config(state: &AppState) -> db::SignIn<'_> {
+    db::SignIn {
+        passkeys: state.config.passkey_login,
+        issuer: state.oidc.as_deref().map(crate::oidc::Provider::issuer),
     }
-}
-
-pub(crate) async fn sign_in_methods(state: &AppState, user_id: &str) -> AppResult<SignInMethods> {
-    let passkeys = if state.config.passkey_login {
-        state.db.list_passkeys(user_id).await?.len()
-    } else {
-        0
-    };
-    let sso = match state.oidc.as_deref() {
-        Some(p) => state
-            .db
-            .list_oidc_identities(user_id)
-            .await?
-            .iter()
-            .filter(|r| r.issuer == p.issuer())
-            .count(),
-        None => 0,
-    };
-    Ok(SignInMethods { passkeys, sso })
 }
 
 fn require_passkey_login(state: &AppState) -> AppResult<()> {
@@ -441,6 +519,8 @@ pub struct RegisterStart {
 pub async fn register_start(
     State(state): State<AppState>,
     MaybeAuth(auth): MaybeAuth,
+    peer: Peer,
+    headers: HeaderMap,
     Json(body): Json<RegisterStart>,
 ) -> AppResult<Json<Value>> {
     let (user, new_user) = match auth {
@@ -518,14 +598,19 @@ pub async fn register_start(
     // credential when asked at creation, and the vault needs it to unlock.
     options["publicKey"]["extensions"]["prf"] = json!({});
 
-    let challenge_id = state
-        .ceremonies
-        .put(Ceremony::Register {
+    let owner = if new_user {
+        visitor(&state, peer.map(|p| p.0.0), &headers)
+    } else {
+        Owner::User(user.id.clone())
+    };
+    let challenge_id = state.ceremonies.put(
+        owner,
+        Ceremony::Register {
             user,
             new_user,
             state: reg_state,
-        })
-        .await;
+        },
+    )?;
     Ok(Json(
         json!({ "challenge_id": challenge_id, "options": options }),
     ))
@@ -544,21 +629,23 @@ pub async fn register_finish(
     jar: CookieJar,
     Json(body): Json<RegisterFinish>,
 ) -> AppResult<(CookieJar, Json<Value>)> {
+    // Adding a passkey to an existing account: only that account's own session may finish it.
+    let ceremony = match &auth {
+        Some(a) if a.via == Via::Session => {
+            state.ceremonies.take_user(&a.user_id, &body.challenge_id)
+        }
+        _ => state.ceremonies.take_visitor(&body.challenge_id),
+    };
     let Some(Ceremony::Register {
         user,
         new_user,
         state: reg_state,
-    }) = state.ceremonies.take(&body.challenge_id).await
+    }) = ceremony
     else {
         return Err(AppError::BadRequest(
             "That request expired. Please try again.".into(),
         ));
     };
-
-    // Adding a passkey to an existing account: only that account's own session may finish it.
-    if !new_user && auth.as_ref().map(|a| (&a.user_id, &a.via)) != Some((&user.id, &Via::Session)) {
-        return Err(AppError::Unauthorized);
-    }
 
     let passkey = state
         .webauthn
@@ -611,7 +698,11 @@ pub async fn register_finish(
 // Login (discoverable credentials: no username needed)
 // ---------------------------------------------------------------------------
 
-pub async fn login_start(State(state): State<AppState>) -> AppResult<Json<Value>> {
+pub async fn login_start(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
     require_passkey_login(&state)?;
     let (mut rcr, auth_state) = state
         .webauthn
@@ -619,7 +710,10 @@ pub async fn login_start(State(state): State<AppState>) -> AppResult<Json<Value>
         .map_err(|e| AppError::Internal(anyhow::anyhow!("webauthn: {e}")))?;
     // We trigger the ceremony from an explicit button press, not autofill.
     rcr.mediation = None;
-    let challenge_id = state.ceremonies.put(Ceremony::Login(auth_state)).await;
+    let challenge_id = state.ceremonies.put(
+        visitor(&state, peer.map(|p| p.0.0), &headers),
+        Ceremony::Login(auth_state),
+    )?;
     Ok(Json(
         json!({ "challenge_id": challenge_id, "options": rcr }),
     ))
@@ -637,7 +731,8 @@ pub async fn login_finish(
     Json(body): Json<LoginFinish>,
 ) -> AppResult<(CookieJar, Json<Value>)> {
     require_passkey_login(&state)?;
-    let Some(Ceremony::Login(auth_state)) = state.ceremonies.take(&body.challenge_id).await else {
+    let Some(Ceremony::Login(auth_state)) = state.ceremonies.take_visitor(&body.challenge_id)
+    else {
         return Err(AppError::BadRequest(
             "That request expired. Please try again.".into(),
         ));
@@ -709,7 +804,7 @@ pub(crate) async fn record_passkey_use(
     save_passkey_use(state, cred_id, &mut passkey, result).await
 }
 
-fn passkey_aad(cred_id: &str) -> String {
+pub(crate) fn passkey_aad(cred_id: &str) -> String {
     format!("passkey:{cred_id}")
 }
 
@@ -768,29 +863,32 @@ pub async fn delete_passkey(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     auth.require_session()?;
-    // Ownership first: another account's passkey is simply "not found".
-    if !state
+    // Every rule is checked where the passkey is deleted, in one transaction.
+    let removal = state
         .db
-        .list_passkeys(&auth.user_id)
-        .await?
-        .iter()
-        .any(|p| p.id == id)
-    {
-        return Err(AppError::NotFound);
-    }
-    let methods = sign_in_methods(&state, &auth.user_id).await?;
-    // Removing a passkey only costs a sign-in method while passkey sign-in is on.
-    let after = methods.total() - methods.passkeys.min(1);
-    if after == 0 {
-        return Err(AppError::BadRequest(
-            "You can't remove your only way to sign in — you'd be locked out.".into(),
-        ));
-    }
-    crate::vault::check_passkey_removal(&state, &auth.user_id, &id).await?;
-    if !state.db.delete_passkey(&auth.user_id, &id).await? {
-        return Err(AppError::NotFound);
-    }
+        .remove_passkey(&auth.user_id, &id, sign_in_config(&state))
+        .await?;
+    removed(removal)?;
+    tracing::info!(user = %auth.user_id, "removed passkey");
     Ok(Json(json!({ "ok": true })))
+}
+
+/// The answer to a [`db::Removal`].
+pub(crate) fn removed(r: db::Removal) -> AppResult<()> {
+    let why = match r {
+        db::Removal::Removed => return Ok(()),
+        db::Removal::NotFound => return Err(AppError::NotFound),
+        db::Removal::RecoveryCode => {
+            "The recovery code can't be removed, only replaced with a new one."
+        }
+        db::Removal::LastUnlocker => {
+            "This is your only passkey or passphrase that unlocks your diary. Add another one first."
+        }
+        db::Removal::LastSignIn => {
+            "You can't remove your only way to sign in — you'd be locked out."
+        }
+    };
+    Err(AppError::BadRequest(why.into()))
 }
 
 // ---------------------------------------------------------------------------
@@ -871,4 +969,93 @@ pub async fn redeem_login_link(
     let jar = start_session(&state, jar, &user_id).await?;
     let user = state.db.get_user(&user_id).await?;
     Ok((jar, Json(json!({ "ok": true, "user": user }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ceremony() -> Ceremony {
+        let origin = Url::parse("http://localhost:8080").unwrap();
+        let w = WebauthnBuilder::new("localhost", &origin)
+            .unwrap()
+            .build()
+            .unwrap();
+        Ceremony::Login(w.start_discoverable_authentication().unwrap().1)
+    }
+
+    fn user(id: &str) -> Owner {
+        Owner::User(id.into())
+    }
+
+    fn client(n: u32) -> Owner {
+        Owner::Visitor(IpAddr::V4(n.into()))
+    }
+
+    #[test]
+    fn ceremonies_belong_to_their_user_and_work_once() {
+        let c = Ceremonies::default();
+        let id = c.put(user("a"), ceremony()).unwrap();
+        assert!(c.take_user("b", &id).is_none(), "not theirs");
+        assert!(c.take_visitor(&id).is_none(), "not a visitor's");
+        assert!(c.take_user("a", &id).is_some(), "still the owner's");
+        assert!(c.take_user("a", &id).is_none(), "once");
+
+        let id = c.put(client(1), ceremony()).unwrap();
+        assert!(c.take_user("a", &id).is_none());
+        assert!(c.take_visitor(&id).is_some());
+        assert!(c.take_visitor(&id).is_none());
+    }
+
+    #[test]
+    fn old_ceremonies_expire() {
+        let c = Ceremonies::default();
+        let id = c.put(user("a"), ceremony()).unwrap();
+        c.users.lock().unwrap().get_mut(&id).unwrap().started = Instant::now()
+            .checked_sub(CEREMONY_TTL + Duration::from_secs(1))
+            .unwrap();
+        assert!(c.take_user("a", &id).is_none());
+    }
+
+    #[test]
+    fn users_are_capped_one_by_one_and_together() {
+        let c = Ceremonies::default();
+        let first = c.put(user("a"), ceremony()).unwrap();
+        let second = c.put(user("a"), ceremony()).unwrap();
+        let other = c.put(user("b"), ceremony()).unwrap();
+        for _ in 0..MAX_PER_USER - 1 {
+            c.put(user("a"), ceremony()).unwrap();
+        }
+        assert!(c.take_user("a", &first).is_none(), "the oldest went");
+        assert!(c.take_user("a", &second).is_some());
+
+        let pending = c.users.lock().unwrap().len();
+        for n in pending..MAX_USERS {
+            c.put(user(&format!("u{n}")), ceremony()).unwrap();
+        }
+        assert!(matches!(
+            c.put(user("late"), ceremony()),
+            Err(AppError::TooManyRequests(_))
+        ));
+        assert!(c.take_user("b", &other).is_some(), "nobody is pushed out");
+        assert!(c.put(user("late"), ceremony()).is_ok());
+    }
+
+    #[test]
+    fn a_flood_of_visitors_only_pushes_out_itself() {
+        let c = Ceremonies::default();
+        let vault = c.put(user("a"), ceremony()).unwrap();
+        let login = c.put(client(1), ceremony()).unwrap();
+        let flood = c.put(client(2), ceremony()).unwrap();
+        for _ in 0..MAX_VISITORS + 10 {
+            c.put(client(2), ceremony()).unwrap();
+        }
+        assert_eq!(c.visitors.lock().unwrap().len(), MAX_VISITORS);
+        assert!(c.take_visitor(&flood).is_none());
+        // Others can still start, and finish what they started.
+        let late = c.put(client(3), ceremony()).unwrap();
+        assert!(c.take_visitor(&late).is_some());
+        assert!(c.take_visitor(&login).is_some());
+        assert!(c.take_user("a", &vault).is_some());
+    }
 }

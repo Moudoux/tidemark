@@ -246,6 +246,25 @@ fn config(issuer: &str, setup_token: Option<&str>, passkey_login: bool) -> Confi
     }
 }
 
+/// A new, empty database: a SQLite file in `dir`, or with
+/// `TIDEMARK_TEST_POSTGRES` (`postgres://user:password@host:port`, a throwaway
+/// server) a database there, to run the suite against Postgres.
+pub(crate) async fn fresh_database(dir: &std::path::Path) -> String {
+    let Ok(server) = std::env::var("TIDEMARK_TEST_POSTGRES") else {
+        return format!("sqlite://{}", dir.join("t.db").display());
+    };
+    use sqlx::{AssertSqlSafe, Connection, Executor};
+    sqlx::any::install_default_drivers();
+    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
+    let mut conn = sqlx::AnyConnection::connect(&format!("{server}/postgres"))
+        .await
+        .unwrap();
+    conn.execute(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .await
+        .unwrap();
+    format!("{server}/{name}")
+}
+
 async fn harness_with(setup_token: Option<&str>, passkey_login: bool) -> Harness {
     harness_custom(setup_token, passkey_login, |_| {}).await
 }
@@ -261,7 +280,7 @@ async fn harness_custom(
     std::fs::create_dir_all(&dir).unwrap();
     let mut cfg = config(&mock.issuer, setup_token, passkey_login);
     tweak(cfg.oidc.as_mut().unwrap());
-    cfg.database_url = format!("sqlite://{}", dir.join("t.db").display());
+    cfg.database_url = fresh_database(&dir).await;
     let db = Db::connect(&cfg.database_url).await.unwrap();
     let provider =
         oidc::Provider::new(cfg.oidc.as_ref().unwrap(), cfg.oidc_redirect_url()).unwrap();
@@ -890,7 +909,7 @@ async fn upgrade_from_v1_keeps_everything() {
     let entry = db.get_entry("u1", "2026-01-01").await.unwrap().unwrap();
     assert_eq!(entry.data, sealed);
     assert_eq!(
-        cipher.decrypt("entry:u1:2026-01-01", &entry.data).unwrap(),
+        *cipher.decrypt("entry:u1:2026-01-01", &entry.data).unwrap(),
         b"secret"
     );
     assert!(db.list_oidc_identities("u1").await.unwrap().is_empty());

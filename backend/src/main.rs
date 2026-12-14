@@ -64,23 +64,37 @@ pub struct AppState {
 
 const KEY_CHECK: &[u8] = b"tidemark-key-check-v1";
 
+const WRONG_KEY: &str =
+    "The encryption key doesn't match this database. Use the key the database was created with.";
+
 /// Make sure the configured key is the one this database was created with,
 /// instead of discovering it later as "decryption failed" on every request.
+/// Nothing may be sealed with the key before this has passed.
 async fn verify_key(db: &Db, cipher: &Cipher) -> Result<()> {
-    match db.get_meta("key_check").await? {
-        Some(sealed) => {
-            let plain = cipher.decrypt("meta:key_check", &sealed).context(
-                "The encryption key doesn't match this database. Use the key the database was created with.",
-            )?;
-            if plain != KEY_CHECK {
-                bail!("key check mismatch");
-            }
-        }
+    let sealed = match db.get_meta("key_check").await? {
+        Some(sealed) => sealed,
         None => {
-            db.set_meta("key_check", cipher.encrypt("meta:key_check", KEY_CHECK)?)
+            // A database that already holds data says which key is right. One
+            // value that opens is enough: a damaged row isn't a wrong key.
+            let existing = db.server_sealed().await?;
+            let opens = |(aad, sealed): &(String, Vec<u8>)| cipher.decrypt(aad, sealed).is_ok();
+            if !existing.is_empty() && !existing.iter().any(opens) {
+                bail!(WRONG_KEY);
+            }
+            db.init_meta("key_check", cipher.encrypt("meta:key_check", KEY_CHECK)?)
                 .await?;
             tracing::info!("initialised encryption key check");
+            // Another instance may have been first: check what is stored.
+            db.get_meta("key_check")
+                .await?
+                .context("the key check wasn't stored")?
         }
+    };
+    let plain = cipher
+        .decrypt("meta:key_check", &sealed)
+        .context(WRONG_KEY)?;
+    if *plain != KEY_CHECK {
+        bail!("key check mismatch");
     }
     Ok(())
 }
@@ -229,6 +243,7 @@ async fn serve() -> Result<()> {
     let cipher = Cipher::from_encoded(&Config::encryption_key()?)?;
     let db = Db::connect(&config.database_url).await?;
     verify_key(&db, &cipher).await?;
+    vault::upgrade_unlockers(&db, &cipher).await?;
     let webauthn = Arc::new(auth::build_webauthn(&config)?);
     let oidc = config
         .oidc
@@ -344,7 +359,7 @@ fn usage() {
     eprintln!(
         "Tidemark — a private mood diary\n\n\
          Usage:\n  tidemark [serve]           Run the server (configured via TIDEMARK_* env vars)\n  \
-         tidemark gen-key <path>    Write a new random encryption key to <path> (mode 0600)\n  \
+         tidemark gen-key <path>    Write a new random encryption key to <path> (mode 0400)\n  \
          tidemark login-link [user] Print a one-time sign-in link (terminal only)\n  \
          tidemark healthcheck       Exit 0 if the local server is healthy"
     );
@@ -369,7 +384,7 @@ async fn main() -> Result<()> {
                 .into();
             crypto::generate_key_file(&path)?;
             eprintln!(
-                "Wrote a new encryption key to {}. Back it up somewhere safe — without it your diary can't be decrypted.",
+                "Wrote a new encryption key to {}. Back it up somewhere safe — without it no diary can be unlocked, not even with a recovery code.",
                 path.display()
             );
             Ok(())

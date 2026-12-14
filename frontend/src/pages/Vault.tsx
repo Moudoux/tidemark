@@ -138,7 +138,7 @@ function SignOut() {
 type SetupStep = 'choose' | 'passkey' | 'passphrase'
 
 function Setup({ info, reload }: { info: VaultInfo; reload: () => void }) {
-  const { refresh } = useAuth()
+  const { refresh, status } = useAuth()
   const [step, setStep] = useState<SetupStep>('choose')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -224,7 +224,7 @@ function Setup({ info, reload }: { info: VaultInfo; reload: () => void }) {
 
       {step === 'passkey' && (
         <div className="stack" style={{ gap: 10 }}>
-          <button className="btn btn-primary btn-lg btn-block" disabled={busy} onClick={() => run(() => addUnlockPasskey())} autoFocus>
+          <button className="btn btn-primary btn-lg btn-block" disabled={busy} onClick={() => run(() => addUnlockPasskey(status?.passkey_login ?? true))} autoFocus>
             <Fingerprint size={18} /> {busy ? 'Waiting for your device…' : 'Create a passkey'}
           </button>
           <p className="subtle">Your device asks twice: once to create the passkey and once to derive your key from it.</p>

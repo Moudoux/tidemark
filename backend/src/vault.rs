@@ -6,7 +6,9 @@
 //!
 //! - each user has one random data key (DEK) that seals their entries;
 //! - the DEK is only ever stored wrapped (XChaCha20-Poly1305) by key-encryption
-//!   keys derived from something the user has: an unlocker;
+//!   keys derived from something the user has (an unlocker), and each wrapped
+//!   copy is sealed again with the server key, so a database copied without the
+//!   key file can't even be attacked offline;
 //! - signing in (OIDC, passkey, link) never unlocks anything by itself; after a
 //!   restart the user unlocks once, and the DEK stays in the keyring below.
 
@@ -16,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use axum::{
     Json,
     extract::{Path, State},
@@ -23,16 +26,16 @@ use axum::{
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::{
     AppState,
-    auth::{self, AuthUser, Ceremony},
-    crypto::{self, Cipher, KdfParams},
-    db::{NewUnlocker, UnlockerRow},
+    auth::{self, AuthUser, Ceremony, Owner},
+    crypto::{self, Cipher, KdfParams, Plaintext},
+    db::{Db, NewUnlocker, UnlockerRow, WRAP_KEK, WRAP_SERVER},
     entries,
     error::{AppError, AppResult},
 };
@@ -47,7 +50,8 @@ pub const KIND_RECOVERY: &str = "recovery";
 
 const MIN_PASSPHRASE_CHARS: usize = 12;
 const MAX_PASSPHRASE_BYTES: usize = 1024;
-/// Wrong passphrases or recovery codes allowed before attempts are spaced out.
+/// Wrong passphrases, recovery codes or passkey keys allowed before attempts are
+/// spaced out.
 const FREE_ATTEMPTS: u32 = 5;
 const ATTEMPT_SPACING: Duration = Duration::from_secs(30);
 
@@ -78,10 +82,13 @@ impl UserKey {
 #[derive(Clone)]
 pub struct Keyring {
     keys: Arc<RwLock<HashMap<String, Arc<UserKey>>>>,
-    /// Failed passphrase/recovery attempts per user: (count, last failure).
+    /// Attempts per user since the last success: (count, time of the last).
     attempts: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     /// Argon2 uses 64 MiB per run: one at a time keeps a small server alive.
     argon: Arc<Semaphore>,
+    /// Per user: setting up, unlocking, locking, erasing and changing unlockers
+    /// run one at a time, and diary writes between them ([`Self::transition`]).
+    transitions: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl Default for Keyring {
@@ -90,6 +97,7 @@ impl Default for Keyring {
             keys: Arc::default(),
             attempts: Arc::default(),
             argon: Arc::new(Semaphore::new(1)),
+            transitions: Arc::default(),
         }
     }
 }
@@ -111,49 +119,69 @@ impl Keyring {
         self.keys.write().unwrap().remove(user_id);
     }
 
-    fn check_attempts(&self, user_id: &str) -> AppResult<()> {
-        let map = self.attempts.lock().unwrap();
-        match map.get(user_id) {
-            Some((n, last)) if *n >= FREE_ATTEMPTS && last.elapsed() < ATTEMPT_SPACING => {
-                Err(AppError::TooManyRequests(format!(
-                    "Too many wrong attempts. Wait {} seconds and try again.",
-                    (ATTEMPT_SPACING - last.elapsed()).as_secs().max(1)
-                )))
-            }
-            _ => Ok(()),
-        }
+    /// Wait for the user's turn to change whether, or how, their diary is
+    /// unlocked, or to write with its key. Held until the change is in both the
+    /// database and memory, so an unlock or write that overlaps a reset can't
+    /// leave a key, or data sealed with it, that outlives the vault.
+    pub(crate) async fn transition(&self, user_id: &str) -> OwnedMutexGuard<()> {
+        let lock = self
+            .transitions
+            .lock()
+            .unwrap()
+            .entry(user_id.to_string())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
     }
 
-    fn record_failure(&self, user_id: &str) {
+    /// Start an unlock attempt: refuse it while attempts are spaced out, or
+    /// count it as failed until [`Self::clear_failures`] says it worked.
+    /// Checking and counting under one lock means requests sent at once can't
+    /// all pass the check before the first of them fails (Argon2 is slow and
+    /// runs one at a time, so they would queue up behind it unthrottled).
+    fn begin_attempt(&self, user_id: &str) -> AppResult<()> {
         let mut map = self.attempts.lock().unwrap();
         let e = map
             .entry(user_id.to_string())
             .or_insert((0, Instant::now()));
+        let since = e.1.elapsed();
+        if e.0 >= FREE_ATTEMPTS && since < ATTEMPT_SPACING {
+            return Err(AppError::TooManyRequests(format!(
+                "Too many wrong attempts. Wait {} seconds and try again.",
+                (ATTEMPT_SPACING - since).as_secs().max(1)
+            )));
+        }
         e.0 += 1;
         e.1 = Instant::now();
+        Ok(())
     }
 
     fn clear_failures(&self, user_id: &str) {
         self.attempts.lock().unwrap().remove(user_id);
     }
 
-    /// Argon2id on a blocking thread, one run at a time server-wide.
+    /// Argon2id on a blocking thread, one run at a time server-wide. The run
+    /// itself holds the permit: a request that is dropped meanwhile (the browser
+    /// went away) doesn't stop the thread, so it mustn't let the next one start.
     async fn argon2id(
         &self,
         passphrase: Zeroizing<String>,
         salt: Vec<u8>,
         params: KdfParams,
     ) -> AppResult<Zeroizing<[u8; 32]>> {
-        let _permit = self
+        let permit = self
             .argon
             .clone()
             .acquire_owned()
             .await
             .map_err(|e| AppError::Internal(e.into()))?;
-        tokio::task::spawn_blocking(move || crypto::argon2id(passphrase.as_bytes(), &salt, params))
-            .await
-            .map_err(|e| AppError::Internal(e.into()))?
-            .map_err(AppError::Internal)
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crypto::argon2id(passphrase.as_bytes(), &salt, params)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .map_err(AppError::Internal)
     }
 }
 
@@ -179,46 +207,19 @@ pub async fn key_for(state: &AppState, user_id: &str) -> AppResult<Arc<UserKey>>
     }
 }
 
-/// Removing a passkey removes its unlocker too: refuse if that would leave only
-/// the recovery code.
-pub(crate) async fn check_passkey_removal(
-    state: &AppState,
-    user_id: &str,
-    passkey_id: &str,
-) -> AppResult<()> {
-    let unlockers = state.db.list_unlockers(user_id).await?;
-    if let Some(u) = unlockers
-        .iter()
-        .find(|u| u.passkey_id.as_deref() == Some(passkey_id))
-    {
-        ensure_not_last(&unlockers, &u.id)?;
-    }
-    Ok(())
-}
-
-fn ensure_not_last(unlockers: &[UnlockerRow], removing: &str) -> AppResult<()> {
-    let left = unlockers
-        .iter()
-        .filter(|u| u.kind != KIND_RECOVERY && u.id != removing)
-        .count();
-    if left == 0 {
-        return Err(AppError::BadRequest(
-            "This is your only passkey or passphrase that unlocks your diary. Add another one first."
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Wrapping
 // ---------------------------------------------------------------------------
 
-fn wrap_aad(user_id: &str, unlocker_id: &str) -> String {
+pub(crate) fn wrap_aad(user_id: &str, unlocker_id: &str) -> String {
     format!("dek:v1:{user_id}:{unlocker_id}")
 }
 
+/// The data key sealed with the key-encryption key, then with the server key,
+/// both bound to the user and the unlocker's ID.
+#[allow(clippy::too_many_arguments)]
 fn new_unlocker(
+    server: &Cipher,
     user_id: &str,
     kind: &str,
     kek: &[u8; 32],
@@ -228,7 +229,8 @@ fn new_unlocker(
     params: Option<String>,
 ) -> AppResult<NewUnlocker> {
     let id = Uuid::new_v4().to_string();
-    let wrapped = Cipher::from_key(kek)?.encrypt(&wrap_aad(user_id, &id), dek)?;
+    let aad = wrap_aad(user_id, &id);
+    let wrapped = server.encrypt(&aad, &Cipher::from_key(kek)?.encrypt(&aad, dek)?)?;
     Ok(NewUnlocker {
         id,
         kind: kind.to_string(),
@@ -239,43 +241,92 @@ fn new_unlocker(
     })
 }
 
-/// Open an unlocker's wrapped key. `None` if the key-encryption key is wrong.
-fn unwrap(row: &UnlockerRow, kek: &[u8; 32]) -> Option<UserKey> {
-    let plain = Zeroizing::new(
-        Cipher::from_key(kek)
-            .ok()?
-            .decrypt(&wrap_aad(&row.user_id, &row.id), &row.wrapped)
-            .ok()?,
-    );
-    let dek: [u8; 32] = plain.as_slice().try_into().ok()?;
-    UserKey::new(Zeroizing::new(dek)).ok()
+/// Take off the server key's layer.
+fn open_outer(server: &Cipher, row: &UnlockerRow) -> anyhow::Result<Plaintext> {
+    server
+        .decrypt(&wrap_aad(&row.user_id, &row.id), &row.wrapped)
+        .with_context(|| format!("server key layer of unlocker {}", row.id))
 }
 
-fn recovery_unlocker(user_id: &str, dek: &[u8; 32]) -> AppResult<(NewUnlocker, String)> {
+/// Open an unlocker's wrapped key. `None` if the key-encryption key is wrong;
+/// an error if the stored row is damaged, whatever the key.
+pub(crate) fn unwrap(
+    server: &Cipher,
+    row: &UnlockerRow,
+    kek: &[u8; 32],
+) -> AppResult<Option<UserKey>> {
+    let inner = match row.wrap_format {
+        WRAP_SERVER => open_outer(server, row)?,
+        // Left by an older version that ran after the upgrade (a rollback);
+        // the next start adds the server key's layer.
+        WRAP_KEK => Zeroizing::new(row.wrapped.clone()),
+        other => {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "unlocker {}: unknown format {other}",
+                row.id
+            )));
+        }
+    };
+    let Ok(plain) = Cipher::from_key(kek)?.decrypt(&wrap_aad(&row.user_id, &row.id), &inner) else {
+        return Ok(None);
+    };
+    let mut dek = Zeroizing::new([0u8; 32]);
+    if plain.len() != dek.len() {
+        return Ok(None);
+    }
+    dek.copy_from_slice(&plain);
+    Ok(Some(UserKey::new(dek)?))
+}
+
+/// Add the server key's layer to unlockers from before it existed. Run at
+/// startup, after the server key has been checked against the database.
+pub async fn upgrade_unlockers(db: &Db, server: &Cipher) -> anyhow::Result<()> {
+    let n = db
+        .upgrade_unlockers(
+            |row| server.encrypt(&wrap_aad(&row.user_id, &row.id), &row.wrapped),
+            |row| open_outer(server, row),
+        )
+        .await
+        .context("adding the server key's layer to the wrapped data keys (nothing was changed)")?;
+    if n > 0 {
+        tracing::info!(
+            unlockers = n,
+            "sealed the wrapped data keys with the server key: from now on every unlock needs \
+             the server key file, so keep a backup of it"
+        );
+    }
+    Ok(())
+}
+
+fn recovery_unlocker(
+    server: &Cipher,
+    user_id: &str,
+    dek: &[u8; 32],
+) -> AppResult<(NewUnlocker, Zeroizing<String>)> {
     let code = crypto::random_secret::<20>();
     let salt = crypto::random_secret::<16>().to_vec();
     let kek = crypto::hkdf_key(code.as_ref(), &salt, INFO_RECOVERY);
-    let u = new_unlocker(user_id, KIND_RECOVERY, &kek, dek, salt, None, None)?;
+    let u = new_unlocker(server, user_id, KIND_RECOVERY, &kek, dek, salt, None, None)?;
     Ok((u, crypto::encode_recovery_code(&code)))
 }
 
 /// Create the user's vault: a new data key, `first` and a recovery code, with
 /// any entries still under the server key re-sealed. Returns the recovery code.
+/// The caller holds the user's transition lock.
 async fn create_vault(
     state: &AppState,
     user_id: &str,
     first: impl FnOnce(&[u8; 32]) -> AppResult<NewUnlocker>,
-) -> AppResult<String> {
+) -> AppResult<Zeroizing<String>> {
     let key = UserKey::new(crypto::random_secret::<32>())?;
     let first = first(&key.dek)?;
-    let (recovery, code) = recovery_unlocker(user_id, &key.dek)?;
     let server = &state.cipher;
+    let (recovery, code) = recovery_unlocker(server, user_id, &key.dek)?;
     let created = state
         .db
         .create_vault(user_id, &[first, recovery], |day, sealed| {
             let aad = entries::entry_aad(user_id, day);
-            let plain = Zeroizing::new(server.decrypt(&aad, sealed)?);
-            key.cipher.encrypt(&aad, &plain)
+            key.cipher.encrypt(&aad, &server.decrypt(&aad, sealed)?)
         })
         .await?;
     if !created {
@@ -288,23 +339,31 @@ async fn create_vault(
     Ok(code)
 }
 
-/// Run `f` with the user's data key, creating the vault if there is none yet.
-/// Returns the new recovery code when a vault was created.
+/// Store an unlocker made for the user's data key, creating the vault if there
+/// is none yet. Returns the new recovery code when a vault was created.
 async fn with_dek_or_create(
     state: &AppState,
     user_id: &str,
     make: impl FnOnce(&[u8; 32]) -> AppResult<NewUnlocker>,
-    store: impl AsyncFnOnce(NewUnlocker) -> AppResult<()>,
-) -> AppResult<Option<String>> {
+    store: impl AsyncFnOnce(NewUnlocker) -> AppResult<bool>,
+) -> AppResult<Option<Zeroizing<String>>> {
+    let _turn = state.keyring.transition(user_id).await;
     match vault_state(state, user_id).await? {
         VaultState::Setup => Ok(Some(create_vault(state, user_id, make).await?)),
         VaultState::Unlocked => {
             let key = key_for(state, user_id).await?;
-            store(make(&key.dek)?).await?;
+            if !store(make(&key.dek)?).await? {
+                return Err(vault_gone());
+            }
             Ok(None)
         }
         VaultState::Locked => Err(AppError::Locked(VaultState::Locked)),
     }
+}
+
+/// The key in memory belongs to a vault that another process erased.
+fn vault_gone() -> AppError {
+    AppError::Conflict("Your diary's encryption changed meanwhile. Reload the page.".into())
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -396,7 +455,9 @@ pub async fn info(State(state): State<AppState>, auth: AuthUser) -> AppResult<Js
 /// `POST /api/vault/lock`: forget the key until the next unlock.
 pub async fn lock(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Value>> {
     auth.require_session()?;
+    let turn = state.keyring.transition(&auth.user_id).await;
     state.keyring.remove(&auth.user_id);
+    drop(turn);
     tracing::info!(user = %auth.user_id, "locked vault");
     Ok(Json(
         json!({ "state": vault_state(&state, &auth.user_id).await? }),
@@ -426,9 +487,18 @@ pub async fn reset(
             "Type your username exactly to confirm.".into(),
         ));
     }
-    state.keyring.remove(&user.id);
-    state.db.reset_vault(&user.id).await?;
-    tracing::warn!(user = %user.id, "erased diary and vault at the user's request");
+    // On a task of its own, so it finishes even if the browser goes away: the
+    // turn must last until the erasing is done.
+    tokio::spawn(async move {
+        let _turn = state.keyring.transition(&user.id).await;
+        state.keyring.remove(&user.id);
+        state.db.reset_vault(&user.id).await?;
+        state.keyring.clear_failures(&user.id);
+        tracing::warn!(user = %user.id, "erased diary and vault at the user's request");
+        Ok::<_, AppError>(())
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))??;
     Ok(Json(json!({ "state": VaultState::Setup })))
 }
 
@@ -439,20 +509,9 @@ pub async fn delete_unlocker(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     auth.require_session()?;
-    let unlockers = state.db.list_unlockers(&auth.user_id).await?;
-    let u = unlockers
-        .iter()
-        .find(|u| u.id == id)
-        .ok_or(AppError::NotFound)?;
-    if u.kind == KIND_RECOVERY {
-        return Err(AppError::BadRequest(
-            "The recovery code can't be removed, only replaced with a new one.".into(),
-        ));
-    }
-    ensure_not_last(&unlockers, &id)?;
-    if !state.db.delete_unlocker(&auth.user_id, &id).await? {
-        return Err(AppError::NotFound);
-    }
+    // Every rule is checked where the row is deleted, in one transaction.
+    auth::removed(state.db.remove_unlocker(&auth.user_id, &id).await?)?;
+    tracing::info!(user = %auth.user_id, "removed unlocker");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -474,6 +533,10 @@ pub async fn set_passphrase(
     auth.require_session()?;
     let uid = &auth.user_id;
     let passphrase = clean_passphrase(body.passphrase)?;
+    // Refuse before spending a second of Argon2 on it.
+    if vault_state(&state, uid).await? == VaultState::Locked {
+        return Err(AppError::Locked(VaultState::Locked));
+    }
     // Argon2 runs before deciding (it's async), so derive the KEK up front.
     let salt = crypto::random_secret::<16>().to_vec();
     let params = KdfParams::DEFAULT;
@@ -484,6 +547,7 @@ pub async fn set_passphrase(
     let kek = crypto::hkdf_key(stretched.as_ref(), &salt, INFO_PASSPHRASE);
     let make = |dek: &[u8; 32]| {
         new_unlocker(
+            &state.cipher,
             uid,
             KIND_PASSPHRASE,
             &kek,
@@ -497,9 +561,16 @@ pub async fn set_passphrase(
         Ok(state.db.replace_unlocker(uid, &u).await?)
     })
     .await?;
-    Ok(Json(
-        json!({ "state": VaultState::Unlocked, "recovery_code": recovery_code }),
-    ))
+    tracing::info!(user = %uid, "set passphrase");
+    Ok(unlocked_with(recovery_code))
+}
+
+/// The reply to adding an unlocker, with the recovery code if that set up the vault.
+fn unlocked_with(recovery_code: Option<Zeroizing<String>>) -> Json<Value> {
+    Json(json!({
+        "state": VaultState::Unlocked,
+        "recovery_code": recovery_code.as_deref().map(String::as_str),
+    }))
 }
 
 /// `POST /api/vault/unlock/passphrase`
@@ -511,7 +582,9 @@ pub async fn unlock_passphrase(
     auth.require_session()?;
     let uid = &auth.user_id;
     let passphrase = Zeroizing::new(body.passphrase);
-    state.keyring.check_attempts(uid)?;
+    if passphrase.len() > MAX_PASSPHRASE_BYTES {
+        return Err(AppError::BadRequest("That passphrase isn't right.".into()));
+    }
     let unlockers = state.db.list_unlockers(uid).await?;
     let Some(row) = unlockers.iter().find(|u| u.kind == KIND_PASSPHRASE) else {
         return Err(AppError::BadRequest(
@@ -519,6 +592,8 @@ pub async fn unlock_passphrase(
         ));
     };
     let params = KdfParams::decode(row.params.as_deref().unwrap_or_default())?;
+    // Counted now, before Argon2, under the same lock as the check.
+    state.keyring.begin_attempt(uid)?;
     let stretched = state
         .keyring
         .argon2id(passphrase, row.salt.clone(), params)
@@ -546,17 +621,19 @@ pub async fn unlock_recovery(
             "That doesn't look like a recovery code: it has 32 letters and digits.".into(),
         ));
     };
-    state.keyring.check_attempts(uid)?;
     let unlockers = state.db.list_unlockers(uid).await?;
     let Some(row) = unlockers.iter().find(|u| u.kind == KIND_RECOVERY) else {
         return Err(AppError::BadRequest(
             "There's no recovery code for this account.".into(),
         ));
     };
+    state.keyring.begin_attempt(uid)?;
     let kek = crypto::hkdf_key(bytes.as_ref(), &row.salt, INFO_RECOVERY);
     finish_unlock(&state, uid, row, &kek, "That recovery code isn't right.").await
 }
 
+/// Open the data key from `row` with `kek` and keep it in memory. The attempt
+/// was counted by [`Keyring::begin_attempt`]; success clears the count.
 async fn finish_unlock(
     state: &AppState,
     uid: &str,
@@ -564,8 +641,16 @@ async fn finish_unlock(
     kek: &[u8; 32],
     wrong: &str,
 ) -> AppResult<Json<Value>> {
-    let Some(key) = unwrap(row, kek) else {
-        state.keyring.record_failure(uid);
+    let _turn = state.keyring.transition(uid).await;
+    // The row was read before the key was derived: if it's gone, so may be the
+    // vault (a reset) or this way to unlock it.
+    let current = state.db.list_unlockers(uid).await?;
+    if !current.iter().any(|u| u.id == row.id) {
+        return Err(AppError::Conflict(
+            "The ways to unlock your diary just changed. Please try again.".into(),
+        ));
+    }
+    let Some(key) = unwrap(&state.cipher, row, kek)? else {
         tracing::warn!(user = %uid, kind = %row.kind, "failed unlock attempt");
         return Err(AppError::BadRequest(wrong.into()));
     };
@@ -582,10 +667,15 @@ pub async fn new_recovery_code(
     auth: AuthUser,
 ) -> AppResult<Json<Value>> {
     auth.require_session()?;
-    let key = key_for(&state, &auth.user_id).await?;
-    let (u, code) = recovery_unlocker(&auth.user_id, &key.dek)?;
-    state.db.replace_unlocker(&auth.user_id, &u).await?;
-    Ok(Json(json!({ "recovery_code": code })))
+    let uid = &auth.user_id;
+    let _turn = state.keyring.transition(uid).await;
+    let key = key_for(&state, uid).await?;
+    let (u, code) = recovery_unlocker(&state.cipher, uid, &key.dek)?;
+    if !state.db.replace_unlocker(uid, &u).await? {
+        return Err(vault_gone());
+    }
+    tracing::info!(user = %uid, "replaced recovery code");
+    Ok(Json(json!({ "recovery_code": code.as_str() })))
 }
 
 // ---------------------------------------------------------------------------
@@ -684,14 +774,13 @@ pub async fn passkey_start(
     if let Some(o) = options.as_object_mut() {
         o.remove("mediation");
     }
-    let challenge_id = state
-        .ceremonies
-        .put(Ceremony::Vault {
-            user_id: uid.clone(),
+    let challenge_id = state.ceremonies.put(
+        Owner::User(uid.clone()),
+        Ceremony::Vault {
             purpose,
             state: auth_state,
-        })
-        .await;
+        },
+    )?;
     Ok(Json(
         json!({ "challenge_id": challenge_id, "options": options }),
     ))
@@ -714,20 +803,16 @@ pub async fn passkey_finish(
 ) -> AppResult<Json<Value>> {
     auth.require_session()?;
     let uid = &auth.user_id;
+    let given = body.prf.map(Zeroizing::new);
     let Some(Ceremony::Vault {
-        user_id,
         purpose,
         state: auth_state,
-    }) = state.ceremonies.take(&body.challenge_id).await
+    }) = state.ceremonies.take_user(uid, &body.challenge_id)
     else {
         return Err(AppError::BadRequest(
             "That request expired. Please try again.".into(),
         ));
     };
-    if &user_id != uid {
-        return Err(AppError::Unauthorized);
-    }
-
     let result = state
         .webauthn
         .finish_passkey_authentication(&body.credential, &auth_state)
@@ -739,9 +824,9 @@ pub async fn passkey_finish(
     auth::record_passkey_use(&state, &cred_id, &result).await?;
 
     let prf = Zeroizing::new(
-        body.prf
+        given
             .as_deref()
-            .and_then(unb64)
+            .and_then(|p| unb64(p))
             .filter(|p| p.len() == 32)
             .ok_or_else(|| {
                 AppError::BadRequest(
@@ -761,16 +846,23 @@ pub async fn passkey_finish(
             }
             let kek = crypto::hkdf_key(&prf, &salt, INFO_PRF);
             let make = |dek: &[u8; 32]| {
-                new_unlocker(uid, KIND_PRF, &kek, dek, salt, Some(passkey_id), None)
+                new_unlocker(
+                    &state.cipher,
+                    uid,
+                    KIND_PRF,
+                    &kek,
+                    dek,
+                    salt,
+                    Some(passkey_id),
+                    None,
+                )
             };
             let recovery_code = with_dek_or_create(&state, uid, make, async |u| {
                 Ok(state.db.insert_unlocker(uid, &u).await?)
             })
             .await?;
             tracing::info!(user = %uid, "added passkey unlocker");
-            Ok(Json(
-                json!({ "state": VaultState::Unlocked, "recovery_code": recovery_code }),
-            ))
+            Ok(unlocked_with(recovery_code))
         }
         PasskeyPurpose::Unlock => {
             let unlockers = state.db.list_unlockers(uid).await?;
@@ -780,6 +872,7 @@ pub async fn passkey_finish(
                 .ok_or_else(|| {
                     AppError::BadRequest("That passkey doesn't unlock your diary.".into())
                 })?;
+            state.keyring.begin_attempt(uid)?;
             let kek = crypto::hkdf_key(&prf, &row.salt, INFO_PRF);
             finish_unlock(
                 &state,
@@ -792,5 +885,28 @@ pub async fn passkey_finish(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_request_keeps_argon2_to_one_run() {
+        let k = Keyring::default();
+        let slow = KdfParams {
+            m_kib: 64 * 1024,
+            t: 8,
+            p: 1,
+        };
+        let run = k.argon2id(Zeroizing::new("x".into()), vec![0; 16], slow);
+        let dropped = tokio::time::timeout(Duration::from_millis(1), run).await;
+        assert!(dropped.is_err(), "still running when it was dropped");
+        assert_eq!(k.argon.available_permits(), 0);
+        // The next one gets its turn when that run ends.
+        k.argon2id(Zeroizing::new("x".into()), vec![0; 16], KdfParams::DEFAULT)
+            .await
+            .unwrap();
     }
 }

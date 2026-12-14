@@ -25,7 +25,7 @@ import { api, type ApiKey, type Passkey, type SsoIdentity, type VaultInfo } from
 import { useAuth } from '../lib/auth'
 import { describeKey } from '../lib/keys'
 import { startSso, takeSsoNotice } from '../lib/sso'
-import { registerPasskey, vaultWithPasskey } from '../lib/webauthn'
+import { UnlockPasskeyError, addUnlockPasskey, vaultWithPasskey } from '../lib/webauthn'
 import { PassphraseForm, RecoveryCode } from './Vault'
 
 const when = (t: number | null) =>
@@ -123,26 +123,26 @@ export default function Settings() {
   const hasPassphrase = vault?.unlockers.some((u) => u.kind === 'passphrase') ?? false
   const unlockMethods = vault?.unlockers.filter((u) => u.kind !== 'recovery').length ?? 0
 
+  /** Whether passkeys also sign in on this server. */
+  const signsIn = status?.passkey_login ?? true
+
   /** Make a passkey unlock the diary too. Explains when the passkey can't. */
   const enrol = (id: string) => attempt(() => vaultWithPasskey(id), 'This passkey now unlocks your diary.')
 
   const addPasskey = () =>
     attempt(async () => {
-      const created = await registerPasskey({})
-      if (created.prfEnabled === false) {
-        flash('ok', "Passkey added for signing in. It can't unlock your diary (no PRF support), so keep a passphrase as well.")
-        return
-      }
       try {
-        await vaultWithPasskey(created.passkey_id)
-        flash('ok', 'Passkey added. It signs you in and unlocks your diary.')
+        await addUnlockPasskey(signsIn)
+        flash('ok', signsIn ? 'Passkey added. It signs you in and unlocks your diary.' : 'Passkey added. It unlocks your diary.')
       } catch (e) {
-        flash('ok', `Passkey added for signing in, but it can't unlock your diary: ${e instanceof Error ? e.message : String(e)}`)
+        // Added for signing in only: worth knowing, but not a failure.
+        if (!(e instanceof UnlockPasskeyError && e.kept)) throw e
+        flash('ok', e.message)
       }
     })
 
   const linked = identities.some((i) => i.active)
-  const canRemovePasskey = linked || ((status?.passkey_login ?? true) && passkeys.length > 1)
+  const canRemovePasskey = linked || (signsIn && passkeys.length > 1)
 
   const attempt = async (fn: () => Promise<unknown>, ok?: string) => {
     try {

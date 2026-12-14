@@ -244,6 +244,9 @@ pub async fn save(
             f.properties().join(", ")
         )));
     }
+    // A reset can't slip in between reading the key and writing with it: the
+    // entry would be unreadable, and setting up again would trip over it.
+    let turn = state.keyring.transition(&auth.user_id).await;
     if !perms.hidden.is_empty()
         && let Some(stored) = load_stored(state, &auth.user_id, day).await?
     {
@@ -258,6 +261,7 @@ pub async fn save(
         .cipher
         .encrypt_json(&entry_aad(&auth.user_id, &key), &data)?;
     state.db.upsert_entry(&auth.user_id, &key, sealed).await?;
+    drop(turn);
     load_one(state, auth, day).await?.ok_or(AppError::NotFound)
 }
 

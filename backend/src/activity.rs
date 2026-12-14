@@ -50,6 +50,8 @@ pub async fn record(state: &AppState, auth: &AuthUser, tool: &str, ok: bool, det
         return;
     };
     let tool: String = tool.chars().take(MAX_TOOL).collect();
+    // As for entries: a reset can't slip in between the key and the write.
+    let _turn = state.keyring.transition(&auth.user_id).await;
     let user_key = state.keyring.get(&auth.user_id);
     let res = state
         .db

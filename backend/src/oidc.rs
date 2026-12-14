@@ -46,7 +46,7 @@ use crate::{
     auth::{self, AuthUser, MaybeAuth},
     config::OidcConfig,
     crypto::ct_eq,
-    db::{self, NewIdentity, User},
+    db::{self, NewIdentity, Removal, User},
     error::{AppError, AppResult},
 };
 
@@ -351,7 +351,7 @@ fn flow_cookie(state: &AppState, value: String) -> Cookie<'static> {
         .build()
 }
 
-fn label_aad(identity_id: &str) -> String {
+pub(crate) fn label_aad(identity_id: &str) -> String {
     format!("oidc:{identity_id}")
 }
 
@@ -762,7 +762,7 @@ pub async fn list_identities(
                 .cipher
                 .decrypt(&label_aad(&r.id), &r.label)
                 .ok()
-                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|b| String::from_utf8(b.to_vec()).ok())
                 .unwrap_or_default();
             json!({
                 "id": r.id,
@@ -784,21 +784,21 @@ pub async fn delete_identity(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     auth.require_session()?;
-    let rows = state.db.list_oidc_identities(&auth.user_id).await?;
-    let Some(row) = rows.iter().find(|r| r.id == id) else {
-        return Err(AppError::NotFound);
-    };
-    let methods = auth::sign_in_methods(&state, &auth.user_id).await?;
-    let usable = state.oidc.as_deref().map(Provider::issuer) == Some(row.issuer.as_str());
-    if usable && methods.total() <= 1 {
-        return Err(AppError::BadRequest(
+    match state
+        .db
+        .remove_oidc_identity(&auth.user_id, &id, auth::sign_in_config(&state))
+        .await?
+    {
+        Removal::LastSignIn => Err(AppError::BadRequest(
             "This is your only way to sign in. Add a passkey first (and keep passkey sign-in on), \
              or you'd be locked out."
                 .into(),
-        ));
+        )),
+        other => {
+            auth::removed(other)?;
+            Ok(Json(json!({ "ok": true })))
+        }
     }
-    state.db.delete_oidc_identity(&auth.user_id, &id).await?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 /// For `/api/auth/status`.

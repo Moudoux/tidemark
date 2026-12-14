@@ -5,7 +5,7 @@ A private, gentle mood diary. Check in each day through a short wizard that chee
 - **Daily check-in wizard**: overall mood, then optional happiness, stress, energy, anxiety, sleep, feelings, activities, "did anything happen?", gratitude and a free-form journal. Each step responds to what you share with an encouraging message.
 - **Insights**: mood over time, how you felt on each scale, a calendar ("year in pixels"), mood mix, which activities and feelings line up with better or harder days, weekday patterns, streaks and moments worth remembering. Views cover a week, a month, 90 days or a year.
 - **Passkeys or single sign-on**: no passwords. Add one passkey per device, or a hardware security key, and optionally sign in through any OpenID Connect provider (Pocket ID, Authelia, Keycloak, …).
-- **Your own key**: every user's entries are sealed with their own key, which only their passkey (via the WebAuthn PRF extension), a passphrase or a recovery code can unlock. A stolen disk or backup is unreadable. After a restart, each user unlocks once and it stays unlocked until the next restart.
+- **Your own key**: every user's entries are sealed with their own key, which only their passkey (via the WebAuthn PRF extension), a passphrase or a recovery code can unlock. A stolen disk or backup is unreadable, and a copy of the database alone can't even be attacked by guessing passphrases. After a restart, each user unlocks once and it stays unlocked until the next restart.
 - **AI-ready**: an MCP server and REST API with scoped API keys let an assistant like Claude analyse your entries and support you.
 - **SQLite by default, Postgres optional**: one small static binary, and a multi-arch (amd64/arm64) Docker image.
 - Responsive on phone and desktop, with light and dark themes.
@@ -17,8 +17,8 @@ mkdir tidemark && cd tidemark
 curl -O https://raw.githubusercontent.com/Moudoux/tidemark/main/compose.yaml
 mkdir -p secrets data
 
-# Create the server key once and back it up. It seals metadata (and entries
-# written before per-user keys); each user's diary has its own key on top.
+# Create the server key once and back it up: without it no diary can be
+# unlocked, not even with a recovery code. Each user's diary also has its own key.
 docker run --rm -v "$PWD/secrets:/out" --user "$(id -u):$(id -g)" \
   ghcr.io/moudoux/tidemark:latest gen-key /out/tidemark.key
 
@@ -154,9 +154,13 @@ Signing in and unlocking are separate. Signing in (passkey, single sign-on or a 
 - **Passphrase**: works everywhere. It's stretched with Argon2id, but anyone with your disk can guess offline, so use four or more random words.
 - **Recovery code**: shown once at setup. If you lose every passkey and your passphrase, it's the only way back in. Nobody, including the server's owner, can recover a diary without one of these.
 
+Every one of them also needs the server key file (`TIDEMARK_ENCRYPTION_KEY_FILE`), so **back that file up**, apart from your database backups.
+
 Manage them in **Settings → Encryption & unlocking**. The full design, threat model and porting notes are in [docs/encryption-design.md](docs/encryption-design.md).
 
 **Upgrading**: existing entries stay sealed with the server key until each user signs in and sets up unlocking. Their entries are then re-encrypted with their own key. Keep `TIDEMARK_ENCRYPTION_KEY` either way.
+
+The first start of a version that seals the data keys with the server key as well (database migration 6) upgrades existing diaries by itself. After that, the server key file is needed for every unlock, and **older versions can't unlock diaries any more**: they start, but call every passphrase wrong. Copy the database and back up the key file before upgrading.
 
 ## Security model
 
@@ -167,12 +171,12 @@ Manage them in **Settings → Encryption & unlocking**. The full design, threat 
 - **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, expiring, revocable, and limited per key (read or read & write, fields, history window). The limits are enforced where entries are read and written, so REST and MCP can't differ, and stored limits that can't be read mean no access.
 - **Wrong API keys**: failed bearer checks on `/api` and `/mcp` are throttled per client (IPv4 address or IPv6 /64): a burst of 10, then 10 a minute. Once a client has used them up, every request of its carrying a key gets 429 with `Retry-After` before any key is checked, so keys can't be found by guessing. Behind a reverse proxy, set `TIDEMARK_TRUSTED_PROXIES` so the client is read from `X-Forwarded-For` (the right-most address that isn't a trusted proxy).
 - **Key activity**: what each key did is logged for 90 days. The key, time, tool and outcome are stored in the clear; the details are sealed with the user's own data key and bound to their row, like entries, so they can't be read without the user's unlock or moved between rows. A call made while the diary is locked keeps no details, and resetting a diary drops them.
-- **Diary encryption**: each user's entries are sealed with XChaCha20-Poly1305 under that user's own random data key. The data key is stored only wrapped by keys derived from a passkey's PRF output (HKDF), a passphrase (Argon2id, 64 MiB) or a recovery code (160 bits), and is held in memory only while unlocked. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. Wrong passphrases and recovery codes are rate-limited per user. See [docs/encryption-design.md](docs/encryption-design.md).
-- **Server key**: stored passkeys, linked accounts' emails and the single sign-on flow cookie are sealed with the server key from `TIDEMARK_ENCRYPTION_KEY`. At startup Tidemark refuses to run with the wrong key.
+- **Diary encryption**: each user's entries are sealed with XChaCha20-Poly1305 under that user's own random data key. The data key is stored only wrapped by keys derived from a passkey's PRF output (HKDF), a passphrase (Argon2id, 64 MiB) or a recovery code (160 bits), and sealed again with the server key. It is held in memory only while unlocked. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. Failed unlocks are rate-limited per user. See [docs/encryption-design.md](docs/encryption-design.md).
+- **Server key**: stored passkeys, linked accounts' emails, the single sign-on flow cookie and the outer layer of every wrapped data key are sealed with the server key from `TIDEMARK_ENCRYPTION_KEY`. At startup Tidemark refuses to run with the wrong key, and warns if other users can read the key file.
 - **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, which tool or route each key called and when, and the issuer and subject ID of a linked single sign-on account.
-- **Threat model**: a stolen disk, database or backup can't reveal mood scores, tags or any text, even together with the server key. Someone who controls the *running* server while you're unlocked can, because the server has to decrypt entries to show them to you and to the MCP tools. On a small server, use zram or no swap so keys in memory can't be paged to disk; the process already refuses core dumps.
+- **Threat model**: a stolen disk, database or backup can't reveal mood scores, tags or any text, even together with the server key (though with it, weak passphrases can be guessed offline). Someone who controls the *running* server while you're unlocked can, because the server has to decrypt entries to show them to you and to the MCP tools. On a small server, use zram or no swap so keys in memory can't be paged to disk; the process already refuses core dumps.
 
-**Back up** `data/` (or your Postgres database) **and** the server key file, and make sure every user has kept their recovery code.
+**Back up** `data/` (or your Postgres database) **and** the server key file (kept somewhere else), and make sure every user has kept their recovery code.
 
 ## Development
 
@@ -184,6 +188,8 @@ just dev      # backend on :8080 + Vite on :5173 with proxy; open http://localho
 just check    # fmt, clippy, tests, lint, build
 just image    # multi-arch Docker build
 ```
+
+Tests use SQLite. To run them on Postgres instead, set `TIDEMARK_TEST_POSTGRES=postgres://user:password@host:port` to a throwaway server; each test creates its own database there.
 
 Layout:
 

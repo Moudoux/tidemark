@@ -10,6 +10,8 @@ use sqlx::{
     any::{AnyPoolOptions, AnyRow},
 };
 
+use crate::vault::KIND_RECOVERY;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Sqlite,
@@ -154,7 +156,21 @@ const MIGRATIONS: &[(i64, &str)] = &[
     CREATE INDEX key_activity_at ON key_activity(at)
     "#,
     ),
+    // How `unlockers.wrapped` is sealed (`WRAP_KEK`, `WRAP_SERVER`). Rows from
+    // before this column have one layer; `upgrade_unlockers` adds the second
+    // at startup, once the server key has been checked.
+    (
+        6,
+        r#"
+    ALTER TABLE unlockers ADD COLUMN wrap_format BIGINT NOT NULL DEFAULT 1
+    "#,
+    ),
 ];
+
+/// `unlockers.wrap_format`: the data key sealed with the key-encryption key.
+pub const WRAP_KEK: i64 = 1;
+/// `unlockers.wrap_format`: the same, sealed again with the server key.
+pub const WRAP_SERVER: i64 = 2;
 
 fn pg_sql(sqlite: &str) -> String {
     sqlite
@@ -240,17 +256,25 @@ impl Db {
                 Backend::Postgres => pg_sql(sqlite),
             };
             let mut tx = self.pool.begin().await?;
+            // Claimed first: another instance starting at the same time waits
+            // here, then finds the migration done.
+            let claimed = sqlx::query(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2) \
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .bind(*version)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+            if claimed.rows_affected() == 0 {
+                continue;
+            }
             for stmt in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                 // Safe: our own migrations, nothing from outside.
                 tx.execute(AssertSqlSafe(stmt))
                     .await
                     .with_context(|| format!("migration {version}"))?;
             }
-            sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
-                .bind(*version)
-                .bind(now())
-                .execute(&mut *tx)
-                .await?;
             tx.commit().await?;
             tracing::info!("applied migration {version}");
         }
@@ -267,13 +291,53 @@ impl Db {
         Ok(row.map(|r| r.get::<Vec<u8>, _>(0)))
     }
 
-    pub async fn set_meta(&self, key: &str, value: Vec<u8>) -> Result<()> {
-        sqlx::query("INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+    /// Store a value unless the key already has one (another instance may have
+    /// just written it).
+    pub async fn init_meta(&self, key: &str, value: Vec<u8>) -> Result<()> {
+        sqlx::query("INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING")
             .bind(key)
             .bind(value)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Everything sealed with the server key, with its associated data: stored
+    /// passkeys, single sign-on labels, the outer layer of wrapped data keys,
+    /// and entries of users who have no vault yet.
+    pub async fn server_sealed(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for r in sqlx::query("SELECT id, data FROM passkeys")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            out.push((crate::auth::passkey_aad(&r.get::<String, _>(0)), r.get(1)));
+        }
+        for r in sqlx::query("SELECT id, label FROM oidc_identities")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            out.push((crate::oidc::label_aad(&r.get::<String, _>(0)), r.get(1)));
+        }
+        for r in sqlx::query("SELECT user_id, id, wrapped FROM unlockers WHERE wrap_format = $1")
+            .bind(WRAP_SERVER)
+            .fetch_all(&self.pool)
+            .await?
+        {
+            let (user, id): (String, String) = (r.get(0), r.get(1));
+            out.push((crate::vault::wrap_aad(&user, &id), r.get(2)));
+        }
+        for r in sqlx::query(
+            "SELECT user_id, day, data FROM entries \
+             WHERE user_id NOT IN (SELECT user_id FROM vaults)",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        {
+            let (user, day): (String, String) = (r.get(0), r.get(1));
+            out.push((crate::entries::entry_aad(&user, &day), r.get(2)));
+        }
+        Ok(out)
     }
 
     // ---- users ----
@@ -456,13 +520,36 @@ impl Db {
         Ok(())
     }
 
-    pub async fn delete_oidc_identity(&self, user_id: &str, id: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM oidc_identities WHERE id = $1 AND user_id = $2")
+    /// Unlink an identity, unless it's the user's only way to sign in.
+    pub async fn remove_oidc_identity(
+        &self,
+        user_id: &str,
+        id: &str,
+        sign_in: SignIn<'_>,
+    ) -> Result<Removal> {
+        let mut tx = self.pool.begin().await?;
+        lock_user(&mut tx, user_id).await?;
+        let Some(row) =
+            sqlx::query("SELECT issuer FROM oidc_identities WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(Removal::NotFound);
+        };
+        let usable = sign_in.issuer == Some(row.get::<String, _>(0).as_str());
+        let (passkeys, sso) = sign_in_methods(&mut tx, user_id, sign_in).await?;
+        if usable && passkeys + sso <= 1 {
+            return Ok(Removal::LastSignIn);
+        }
+        sqlx::query("DELETE FROM oidc_identities WHERE id = $1 AND user_id = $2")
             .bind(id)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(res.rows_affected() > 0)
+        tx.commit().await?;
+        Ok(Removal::Removed)
     }
 
     // ---- one-time sign-in links ----
@@ -576,13 +663,50 @@ impl Db {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn delete_passkey(&self, user_id: &str, id: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM passkeys WHERE id = $1 AND user_id = $2")
+    /// Delete a passkey, and its unlocker with it (ON DELETE CASCADE), unless
+    /// it's the user's only way to sign in or the last passkey or passphrase
+    /// that unlocks their diary.
+    pub async fn remove_passkey(
+        &self,
+        user_id: &str,
+        id: &str,
+        sign_in: SignIn<'_>,
+    ) -> Result<Removal> {
+        let mut tx = self.pool.begin().await?;
+        lock_user(&mut tx, user_id).await?;
+        // Ownership first: another account's passkey is simply "not found".
+        let owned = sqlx::query("SELECT 1 FROM passkeys WHERE id = $1 AND user_id = $2")
             .bind(id)
             .bind(user_id)
-            .execute(&self.pool)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if !owned {
+            return Ok(Removal::NotFound);
+        }
+        // Removing a passkey only costs a sign-in method while passkey sign-in is on.
+        let (passkeys, sso) = sign_in_methods(&mut tx, user_id, sign_in).await?;
+        if passkeys + sso - passkeys.min(1) == 0 {
+            return Ok(Removal::LastSignIn);
+        }
+        let unlocker =
+            sqlx::query("SELECT id FROM unlockers WHERE passkey_id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(u) = unlocker
+            && is_last_unlocker(&mut tx, user_id, u.get(0)).await?
+        {
+            return Ok(Removal::LastUnlocker);
+        }
+        sqlx::query("DELETE FROM passkeys WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&mut *tx)
             .await?;
-        Ok(res.rows_affected() > 0)
+        tx.commit().await?;
+        Ok(Removal::Removed)
     }
 
     // ---- sessions ----
@@ -851,6 +975,7 @@ impl Db {
         reseal: impl Fn(&str, &[u8]) -> Result<Vec<u8>>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        lock_user(&mut tx, user_id).await?;
         let inserted = sqlx::query(
             "INSERT INTO vaults (user_id, created_at) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING",
         )
@@ -886,8 +1011,8 @@ impl Db {
 
     pub async fn list_unlockers(&self, user_id: &str) -> Result<Vec<UnlockerRow>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, kind, passkey_id, salt, params, wrapped, created_at, last_used_at \
-             FROM unlockers WHERE user_id = $1 ORDER BY created_at, id",
+            "SELECT id, user_id, kind, passkey_id, salt, params, wrapped, created_at, last_used_at, \
+             wrap_format FROM unlockers WHERE user_id = $1 ORDER BY created_at, id",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -895,13 +1020,24 @@ impl Db {
         Ok(rows.into_iter().map(unlocker_row).collect())
     }
 
-    pub async fn insert_unlocker(&self, user_id: &str, u: &NewUnlocker) -> Result<()> {
-        insert_unlocker(&self.pool, user_id, u).await
+    /// Add an unlocker. Returns false if the user has no vault (any more).
+    pub async fn insert_unlocker(&self, user_id: &str, u: &NewUnlocker) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        if !lock_vault(&mut tx, user_id).await? {
+            return Ok(false);
+        }
+        insert_unlocker(&mut *tx, user_id, u).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
-    /// Swap the user's unlockers of `kind` for `u` (a new passphrase or recovery code).
-    pub async fn replace_unlocker(&self, user_id: &str, u: &NewUnlocker) -> Result<()> {
+    /// Swap the user's unlockers of `kind` for `u` (a new passphrase or recovery
+    /// code). Returns false if the user has no vault (any more).
+    pub async fn replace_unlocker(&self, user_id: &str, u: &NewUnlocker) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        if !lock_vault(&mut tx, user_id).await? {
+            return Ok(false);
+        }
         sqlx::query("DELETE FROM unlockers WHERE user_id = $1 AND kind = $2")
             .bind(user_id)
             .bind(&u.kind)
@@ -909,7 +1045,7 @@ impl Db {
             .await?;
         insert_unlocker(&mut *tx, user_id, u).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn touch_unlocker(&self, id: &str) -> Result<()> {
@@ -921,18 +1057,101 @@ impl Db {
         Ok(())
     }
 
-    pub async fn delete_unlocker(&self, user_id: &str, id: &str) -> Result<bool> {
-        let res = sqlx::query("DELETE FROM unlockers WHERE id = $1 AND user_id = $2")
+    /// Remove an unlocker, unless it's the last passkey or passphrase.
+    pub async fn remove_unlocker(&self, user_id: &str, id: &str) -> Result<Removal> {
+        let mut tx = self.pool.begin().await?;
+        lock_user(&mut tx, user_id).await?;
+        let row = sqlx::query("SELECT kind FROM unlockers WHERE id = $1 AND user_id = $2")
             .bind(id)
             .bind(user_id)
-            .execute(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
-        Ok(res.rows_affected() > 0)
+        match row.map(|r| r.get::<String, _>(0)) {
+            None => return Ok(Removal::NotFound),
+            Some(kind) if kind == KIND_RECOVERY => return Ok(Removal::RecoveryCode),
+            Some(_) => {}
+        }
+        if is_last_unlocker(&mut tx, user_id, id).await? {
+            return Ok(Removal::LastUnlocker);
+        }
+        sqlx::query("DELETE FROM unlockers WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Removal::Removed)
+    }
+
+    /// Seal every wrapped data key that only has the inner layer again with
+    /// `seal`, all in one transaction. Each new value is read back and must
+    /// `open` to the old one, or nothing changes. Returns how many there were.
+    /// Safe to run again, and from two instances at once.
+    pub async fn upgrade_unlockers(
+        &self,
+        seal: impl Fn(&UnlockerRow) -> Result<Vec<u8>>,
+        open: impl Fn(&UnlockerRow) -> Result<crate::crypto::Plaintext>,
+    ) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        // A write first, on a row that exists (the key check): a second
+        // instance waits here and then finds nothing left to do.
+        let locked = sqlx::query("UPDATE meta SET value = value WHERE key = 'key_check'")
+            .execute(&mut *tx)
+            .await?;
+        anyhow::ensure!(
+            locked.rows_affected() == 1,
+            "the server key must be checked before unlockers are upgraded"
+        );
+        let old = unlockers_with_format(&mut tx, WRAP_KEK).await?;
+        if old.is_empty() {
+            return Ok(0);
+        }
+        for row in &old {
+            let res = sqlx::query(
+                "UPDATE unlockers SET wrapped = $1, wrap_format = $2 \
+                 WHERE id = $3 AND wrap_format = $4",
+            )
+            .bind(seal(row)?)
+            .bind(WRAP_SERVER)
+            .bind(&row.id)
+            .bind(WRAP_KEK)
+            .execute(&mut *tx)
+            .await?;
+            anyhow::ensure!(
+                res.rows_affected() == 1,
+                "unlocker {} changed while it was being upgraded",
+                row.id
+            );
+        }
+        let new: std::collections::HashMap<String, UnlockerRow> =
+            unlockers_with_format(&mut tx, WRAP_SERVER)
+                .await?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+        for row in &old {
+            let stored = new
+                .get(&row.id)
+                .with_context(|| format!("unlocker {} disappeared", row.id))?;
+            anyhow::ensure!(
+                *open(stored)? == row.wrapped,
+                "unlocker {} didn't survive the upgrade",
+                row.id
+            );
+        }
+        tx.commit().await?;
+        if self.backend == Backend::Sqlite {
+            // Don't leave the old values behind in the write-ahead log. Best
+            // effort: another connection may be reading.
+            let _ = self.pool.execute("PRAGMA wal_checkpoint(TRUNCATE)").await;
+        }
+        Ok(old.len())
     }
 
     /// Forget a user's vault and everything sealed with it, in one transaction.
     pub async fn reset_vault(&self, user_id: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        lock_user(&mut tx, user_id).await?;
         for sql in [
             // Sealed with the key being forgotten: keep only the plain columns.
             "UPDATE key_activity SET sealed = NULL WHERE key_id IN (SELECT id FROM api_keys WHERE user_id = $1)",
@@ -1004,6 +1223,103 @@ impl Db {
             .await?;
         Ok(res.rows_affected() > 0)
     }
+}
+
+type Tx = sqlx::Transaction<'static, sqlx::Any>;
+
+/// Start a transaction's work on one user's unlockers, passkeys or sign-in
+/// methods: a write that changes nothing takes the user's row lock (Postgres)
+/// or the database's write lock (SQLite). Whatever is read next can't change
+/// before the commit, as long as everyone who changes it starts here. It has
+/// to come before any read: SQLite can't turn an outdated read into a write,
+/// and Postgres sees what others committed only from the next statement on.
+async fn lock_user(tx: &mut Tx, user_id: &str) -> Result<()> {
+    sqlx::query("UPDATE users SET display_name = display_name WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// [`lock_user`], and whether they have a vault.
+async fn lock_vault(tx: &mut Tx, user_id: &str) -> Result<bool> {
+    lock_user(tx, user_id).await?;
+    Ok(sqlx::query("SELECT 1 FROM vaults WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some())
+}
+
+async fn unlockers_with_format(tx: &mut Tx, format: i64) -> Result<Vec<UnlockerRow>> {
+    let rows = sqlx::query(
+        "SELECT id, user_id, kind, passkey_id, salt, params, wrapped, created_at, last_used_at, \
+         wrap_format FROM unlockers WHERE wrap_format = $1",
+    )
+    .bind(format)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().map(unlocker_row).collect())
+}
+
+/// Whether the user has no passkey or passphrase unlocker besides `id`.
+async fn is_last_unlocker(tx: &mut Tx, user_id: &str, id: &str) -> Result<bool> {
+    let others: i64 = sqlx::query(
+        "SELECT COUNT(*) FROM unlockers WHERE user_id = $1 AND kind <> $2 AND id <> $3",
+    )
+    .bind(user_id)
+    .bind(KIND_RECOVERY)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?
+    .get(0);
+    Ok(others == 0)
+}
+
+/// What counts as a way to sign in, from the server's configuration.
+#[derive(Clone, Copy)]
+pub struct SignIn<'a> {
+    pub passkeys: bool,
+    /// The configured single sign-on provider.
+    pub issuer: Option<&'a str>,
+}
+
+/// The user's ways to sign in: (passkeys, single sign-on identities).
+async fn sign_in_methods(tx: &mut Tx, user_id: &str, sign_in: SignIn<'_>) -> Result<(i64, i64)> {
+    let passkeys = if sign_in.passkeys {
+        sqlx::query("SELECT COUNT(*) FROM passkeys WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&mut **tx)
+            .await?
+            .get(0)
+    } else {
+        0
+    };
+    let sso = match sign_in.issuer {
+        Some(issuer) => {
+            sqlx::query("SELECT COUNT(*) FROM oidc_identities WHERE user_id = $1 AND issuer = $2")
+                .bind(user_id)
+                .bind(issuer)
+                .fetch_one(&mut **tx)
+                .await?
+                .get(0)
+        }
+        None => 0,
+    };
+    Ok((passkeys, sso))
+}
+
+/// The answer to removing a passkey, an unlocker or a linked account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    NotFound,
+    /// The recovery code can only be replaced.
+    RecoveryCode,
+    /// The last passkey or passphrase that unlocks the diary.
+    LastUnlocker,
+    /// The last way to sign in.
+    LastSignIn,
 }
 
 pub fn now() -> i64 {
@@ -1135,7 +1451,8 @@ pub struct NewApiKey<'a> {
     pub expires_at: i64,
 }
 
-/// A wrapped copy of a user's data key. `wrapped` is already sealed.
+/// A wrapped copy of a user's data key. `wrapped` already has both layers
+/// (`WRAP_SERVER`).
 pub struct NewUnlocker {
     pub id: String,
     /// `prf`, `passphrase` or `recovery`.
@@ -1151,8 +1468,8 @@ where
     E: sqlx::Executor<'e, Database = sqlx::Any>,
 {
     sqlx::query(
-        "INSERT INTO unlockers (id, user_id, kind, passkey_id, salt, params, wrapped, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO unlockers (id, user_id, kind, passkey_id, salt, params, wrapped, created_at, \
+         wrap_format) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&u.id)
     .bind(user_id)
@@ -1162,6 +1479,7 @@ where
     .bind(u.params.clone())
     .bind(u.wrapped.clone())
     .bind(now())
+    .bind(WRAP_SERVER)
     .execute(exec)
     .await?;
     Ok(())
@@ -1177,6 +1495,8 @@ pub struct UnlockerRow {
     pub wrapped: Vec<u8>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// `WRAP_KEK` or `WRAP_SERVER`.
+    pub wrap_format: i64,
 }
 
 fn unlocker_row(r: AnyRow) -> UnlockerRow {
@@ -1190,6 +1510,7 @@ fn unlocker_row(r: AnyRow) -> UnlockerRow {
         wrapped: r.get(6),
         created_at: r.get(7),
         last_used_at: r.get(8),
+        wrap_format: r.get(9),
     }
 }
 

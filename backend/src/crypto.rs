@@ -1,9 +1,11 @@
 //! Application-level encryption for everything sensitive that hits the database.
 //!
-//! Every diary entry and every stored passkey is sealed with XChaCha20-Poly1305
-//! using a 256-bit master key that never touches the database. Each ciphertext is
-//! bound to its row through associated data (e.g. `entry:<user>:<date>`), so
-//! encrypted blobs can't be swapped between rows without detection.
+//! Everything is sealed with XChaCha20-Poly1305 under a 256-bit key: diary
+//! entries with their user's own data key (`vault.rs`); stored passkeys, SSO
+//! labels and the outer layer of every wrapped data key with the server key,
+//! which never touches the database. Each ciphertext is bound to its row through
+//! associated data (e.g. `entry:<user>:<date>`), so encrypted blobs can't be
+//! swapped between rows without detection.
 //!
 //! Layout of a sealed value: `[version: u8 = 1][nonce: 24 bytes][ciphertext+tag]`.
 
@@ -24,6 +26,10 @@ use zeroize::Zeroizing;
 const VERSION: u8 = 1;
 const NONCE_LEN: usize = 24;
 
+/// Decrypted data, wiped when dropped.
+pub type Plaintext = Zeroizing<Vec<u8>>;
+
+/// A key ready for use, wiped when dropped.
 #[derive(Clone)]
 pub struct Cipher {
     aead: XChaCha20Poly1305,
@@ -45,16 +51,18 @@ impl Cipher {
     /// Parse a key given as base64 (standard or URL-safe) or as 64 hex characters.
     pub fn from_encoded(encoded: &str) -> Result<Self> {
         let s = encoded.trim();
-        let bytes = if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-            hex::decode(s)?
-        } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(s)
-                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
-                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s))
-                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s))
-                .context("encryption key is neither valid base64 nor 64 hex characters")?
-        };
+        let bytes = Zeroizing::new(
+            if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                hex::decode(s)?
+            } else {
+                base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
+                    .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s))
+                    .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s))
+                    .context("encryption key is neither valid base64 nor 64 hex characters")?
+            },
+        );
         Self::from_key(&bytes)
     }
 
@@ -79,7 +87,7 @@ impl Cipher {
         Ok(out)
     }
 
-    pub fn decrypt(&self, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+    pub fn decrypt(&self, aad: &str, sealed: &[u8]) -> Result<Plaintext> {
         if sealed.len() < 1 + NONCE_LEN + 16 {
             bail!("ciphertext too short");
         }
@@ -96,11 +104,12 @@ impl Cipher {
                     aad: aad.as_bytes(),
                 },
             )
+            .map(Zeroizing::new)
             .map_err(|_| anyhow!("decryption failed (wrong key or tampered data)"))
     }
 
     pub fn encrypt_json<T: serde::Serialize>(&self, aad: &str, value: &T) -> Result<Vec<u8>> {
-        self.encrypt(aad, &serde_json::to_vec(value)?)
+        self.encrypt(aad, &Zeroizing::new(serde_json::to_vec(value)?))
     }
 
     pub fn decrypt_json<T: serde::de::DeserializeOwned>(
@@ -169,28 +178,32 @@ impl KdfParams {
         format!("m={},t={},p={}", self.m_kib, self.t, self.p)
     }
 
+    /// Refuses anything malformed, and parameters that a tampered row could
+    /// use to exhaust memory or time (over 256 MiB, 16 passes or 4 lanes).
     pub fn decode(s: &str) -> Result<Self> {
-        let mut p = KdfParams {
-            m_kib: 0,
-            t: 0,
-            p: 0,
-        };
+        let (mut m, mut t, mut p) = (None, None, None);
         for part in s.split(',') {
             let (k, v) = part
                 .split_once('=')
                 .ok_or_else(|| anyhow!("bad KDF params"))?;
             let v: u32 = v.parse()?;
-            match k {
-                "m" => p.m_kib = v,
-                "t" => p.t = v,
-                "p" => p.p = v,
+            let slot = match k {
+                "m" => &mut m,
+                "t" => &mut t,
+                "p" => &mut p,
                 _ => bail!("unknown KDF param {k}"),
+            };
+            if slot.replace(v).is_some() {
+                bail!("repeated KDF param {k}");
             }
         }
-        if p.m_kib == 0 || p.t == 0 || p.p == 0 {
+        let (Some(m_kib), Some(t), Some(p)) = (m, t, p) else {
             bail!("incomplete KDF params");
+        };
+        if !(1..=256 * 1024).contains(&m_kib) || !(1..=16).contains(&t) || !(1..=4).contains(&p) {
+            bail!("KDF params out of range: {s}");
         }
-        Ok(p)
+        Ok(KdfParams { m_kib, t, p })
     }
 }
 
@@ -213,8 +226,8 @@ pub fn argon2id(passphrase: &[u8], salt: &[u8], params: KdfParams) -> Result<Zer
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// 20 bytes → 32 characters in groups of four: `XXXX-XXXX-…`.
-pub fn encode_recovery_code(bytes: &[u8; 20]) -> String {
-    let mut chars = String::with_capacity(39);
+pub fn encode_recovery_code(bytes: &[u8; 20]) -> Zeroizing<String> {
+    let mut chars = Zeroizing::new(String::with_capacity(39));
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in bytes {
         acc = (acc << 8) | u32::from(b);
@@ -271,7 +284,8 @@ pub fn sha256_hex(input: &str) -> String {
     hex::encode(Sha256::digest(input.as_bytes()))
 }
 
-/// Constant-time-ish equality for short secrets.
+/// Constant-time-ish equality for short secrets (the setup token, the single
+/// sign-on `state`). Keys are never compared: the AEAD tag decides.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -279,7 +293,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Write a fresh 32-byte key (base64) to `path` with 0600 permissions.
+/// Write a fresh 32-byte key (base64) to `path`, readable only by its owner (0400).
 /// Refuses to overwrite an existing file. The key is never printed.
 pub fn generate_key_file(path: &Path) -> Result<()> {
     if path.exists() {
@@ -293,21 +307,23 @@ pub fn generate_key_file(path: &Path) -> Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let mut key = [0u8; 32];
-    fill_random(&mut key);
-    let encoded = base64::engine::general_purpose::STANDARD.encode(key);
+    let key = random_secret::<32>();
+    let mut encoded = Zeroizing::new(String::with_capacity(45));
+    base64::engine::general_purpose::STANDARD.encode_string(key.as_ref(), &mut encoded);
+    encoded.push('\n');
 
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o400);
     }
     let mut f = opts
         .open(path)
         .with_context(|| format!("creating {}", path.display()))?;
-    writeln!(f, "{encoded}")?;
+    f.write_all(encoded.as_bytes())?;
+    f.sync_all()?;
     Ok(())
 }
 
@@ -319,7 +335,7 @@ mod tests {
     fn roundtrip_and_aad_binding() {
         let c = Cipher::from_key(&[7u8; 32]).unwrap();
         let sealed = c.encrypt("entry:a:2026-01-01", b"hello").unwrap();
-        assert_eq!(c.decrypt("entry:a:2026-01-01", &sealed).unwrap(), b"hello");
+        assert_eq!(*c.decrypt("entry:a:2026-01-01", &sealed).unwrap(), b"hello");
         assert!(c.decrypt("entry:a:2026-01-02", &sealed).is_err());
         let other = Cipher::from_key(&[8u8; 32]).unwrap();
         assert!(other.decrypt("entry:a:2026-01-01", &sealed).is_err());
@@ -341,7 +357,7 @@ mod tests {
             *random
         );
         assert!(decode_recovery_code(&code[..30]).is_none());
-        assert!(decode_recovery_code(&format!("{code}A")).is_none());
+        assert!(decode_recovery_code(&format!("{}A", &code[..])).is_none());
         assert!(decode_recovery_code("UUUU").is_none());
     }
 
@@ -349,7 +365,22 @@ mod tests {
     fn kdf_params_and_derivation() {
         let p = KdfParams::DEFAULT;
         assert_eq!(KdfParams::decode(&p.encode()).unwrap(), p);
-        assert!(KdfParams::decode("m=1,t=1").is_err());
+        for bad in [
+            "",
+            "m=1,t=1",
+            "m=1,t=1,p=1,p=1",
+            "m=1,t=1,p=1,x=1",
+            "m=0,t=1,p=1",
+            "m=1,t=0,p=1",
+            "m=1,t=1,p=0",
+            "m=262145,t=1,p=1",
+            "m=1,t=17,p=1",
+            "m=1,t=1,p=5",
+            "m=4294967296,t=1,p=1",
+        ] {
+            assert!(KdfParams::decode(bad).is_err(), "{bad}");
+        }
+        assert!(KdfParams::decode("m=262144,t=16,p=4").is_ok());
         let cheap = KdfParams {
             m_kib: 64,
             t: 1,
@@ -361,6 +392,27 @@ mod tests {
         assert_eq!(*a, *b);
         assert_ne!(*a, *c);
         assert_ne!(*hkdf_key(&*a, b"s", "x"), *hkdf_key(&*a, b"s", "y"));
+    }
+
+    #[test]
+    fn key_files_are_private_and_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("tidemark-key-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("server.key");
+        generate_key_file(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.len(), 45);
+        assert!(Cipher::from_encoded(&text).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
+        assert!(generate_key_file(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

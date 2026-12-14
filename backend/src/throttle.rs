@@ -145,7 +145,7 @@ impl Default for RateLimiter {
 
 /// One bucket per IPv4 address, and per /64 for IPv6 (one host usually has a
 /// whole /64 to rotate through).
-fn bucket_key(ip: IpAddr) -> IpAddr {
+pub fn bucket_key(ip: IpAddr) -> IpAddr {
     match canonical(ip) {
         IpAddr::V6(v6) => {
             let s = v6.segments();

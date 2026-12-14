@@ -134,15 +134,42 @@ export async function vaultWithPasskey(passkeyId?: string) {
   return api.vaultPasskeyFinish({ challenge_id, credential, prf })
 }
 
-/** Create a new passkey and, if it supports PRF, make it unlock the diary too. */
-export async function addUnlockPasskey(opts: { name?: string } = {}) {
-  const created = await registerPasskey(opts)
-  if (created.prfEnabled === false) {
-    throw new Error(
-      "The passkey was added for signing in, but it can't unlock your diary (it doesn't support the PRF extension). Use a passphrase instead, or try another browser or security key.",
+/** `addUnlockPasskey` couldn't make the passkey unlock. `kept`: it exists anyway. */
+export class UnlockPasskeyError extends Error {
+  readonly kept: boolean
+  constructor(message: string, kept: boolean) {
+    super(message)
+    this.kept = kept
+  }
+}
+
+/**
+ * Create a passkey and make it unlock the diary (two touches). If that fails
+ * (no PRF, or the second touch is cancelled), the new passkey is removed again,
+ * unless passkeys also sign in here (`signsIn`): then it's useful, and stays.
+ */
+export async function addUnlockPasskey(signsIn: boolean) {
+  const created = await registerPasskey({})
+  try {
+    if (created.prfEnabled === false) throw new Error("It doesn't support the PRF extension.")
+    return await vaultWithPasskey(created.passkey_id)
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e)
+    const advice = 'Use a passphrase instead, or try another browser or security key.'
+    if (signsIn) {
+      throw new UnlockPasskeyError(`The passkey was added for signing in, but it doesn't unlock your diary. ${why} ${advice}`, true)
+    }
+    const removed = await api.deletePasskey(created.passkey_id).then(
+      () => true,
+      () => false,
+    )
+    throw new UnlockPasskeyError(
+      removed
+        ? `The new passkey couldn't unlock your diary, so it wasn't kept. ${why} ${advice}`
+        : `The new passkey doesn't unlock your diary, and it couldn't be removed again. ${why} ${advice}`,
+      !removed,
     )
   }
-  return vaultWithPasskey(created.passkey_id)
 }
 
 export async function loginWithPasskey() {
