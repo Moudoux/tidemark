@@ -1,8 +1,21 @@
-//! End-to-end tests for single sign-on against an in-process mock OpenID provider.
-//! The provider signs ID tokens with a fresh Ed25519 key per test run.
+//! End-to-end tests for single sign-on against an in-process mock OpenID
+//! provider, which signs ID tokens with aws-lc-rs keys (Ed25519 by default,
+//! ECDSA P-256 or RSA where a test says so). The ID token checks themselves
+//! are also tested one by one in `oidc/client_tests.rs`.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
+use aws_lc_rs::{
+    rand::SystemRandom,
+    rsa::KeySize,
+    signature::{
+        ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RSA_PKCS1_SHA256,
+        RsaKeyPair,
+    },
+};
 use axum::{
     Form, Json, Router,
     body::{Body, to_bytes},
@@ -11,18 +24,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base64::Engine;
-use openidconnect::{
-    AccessToken, AdditionalClaims, Audience, EndUserEmail, EndUserUsername, IdToken, IdTokenClaims,
-    IssuerUrl, JsonWebKeyId, Nonce, PrivateSigningKey, StandardClaims, SubjectIdentifier,
-    core::{
-        CoreEdDsaPrivateSigningKey, CoreGenderClaim, CoreJsonWebKeySet,
-        CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
-    },
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256, Sha512};
 use tower::ServiceExt;
 use url::Url;
 
@@ -39,6 +46,97 @@ const CLIENT_SECRET: &str = "test-client-secret";
 pub(crate) const ORIGIN: &str = "http://localhost:8080";
 
 // ---------------------------------------------------------------------------
+// Signing keys
+// ---------------------------------------------------------------------------
+
+pub(crate) fn b64(data: impl AsRef<[u8]>) -> String {
+    URL_SAFE_NO_PAD.encode(data)
+}
+
+/// A provider's signing key.
+pub(crate) enum TestKey {
+    Ed25519(Ed25519KeyPair),
+    P256(EcdsaKeyPair),
+    Rsa(RsaKeyPair),
+}
+
+impl TestKey {
+    pub(crate) fn ed25519() -> Self {
+        Self::Ed25519(Ed25519KeyPair::generate().unwrap())
+    }
+
+    pub(crate) fn p256() -> Self {
+        Self::P256(EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap())
+    }
+
+    pub(crate) fn rsa() -> Self {
+        Self::Rsa(RsaKeyPair::generate(KeySize::Rsa2048).unwrap())
+    }
+
+    pub(crate) fn alg(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "EdDSA",
+            Self::P256(_) => "ES256",
+            Self::Rsa(_) => "RS256",
+        }
+    }
+
+    pub(crate) fn jwk(&self, kid: &str) -> Value {
+        let mut jwk = match self {
+            Self::Ed25519(k) => {
+                json!({ "kty": "OKP", "crv": "Ed25519", "x": b64(k.public_key()) })
+            }
+            Self::P256(k) => {
+                // An uncompressed point: 4, x, y.
+                let p = k.public_key().as_ref();
+                json!({ "kty": "EC", "crv": "P-256", "x": b64(&p[1..33]), "y": b64(&p[33..]) })
+            }
+            Self::Rsa(k) => {
+                let n = k.public_key().modulus().big_endian_without_leading_zero();
+                let e = k.public_key().exponent().big_endian_without_leading_zero();
+                json!({ "kty": "RSA", "n": b64(n), "e": b64(e) })
+            }
+        };
+        jwk["kid"] = json!(kid);
+        jwk["use"] = json!("sig");
+        jwk["alg"] = json!(self.alg());
+        jwk
+    }
+
+    pub(crate) fn sign(&self, kid: &str, claims: &Value) -> String {
+        self.sign_with(
+            &json!({ "alg": self.alg(), "kid": kid, "typ": "JWT" }),
+            claims,
+        )
+    }
+
+    pub(crate) fn sign_with(&self, header: &Value, claims: &Value) -> String {
+        let input = format!("{}.{}", b64(header.to_string()), b64(claims.to_string()));
+        let rng = SystemRandom::new();
+        let signature = match self {
+            Self::Ed25519(k) => k.sign(input.as_bytes()).as_ref().to_vec(),
+            Self::P256(k) => k.sign(&rng, input.as_bytes()).unwrap().as_ref().to_vec(),
+            Self::Rsa(k) => {
+                let mut signature = vec![0; k.public_modulus_len()];
+                k.sign(&RSA_PKCS1_SHA256, &rng, input.as_bytes(), &mut signature)
+                    .unwrap();
+                signature
+            }
+        };
+        format!("{input}.{}", b64(signature))
+    }
+
+    /// The `at_hash` a provider with this key sends for `access_token`.
+    pub(crate) fn at_hash(&self, access_token: &str) -> String {
+        let hash = match self {
+            Self::Ed25519(_) => Sha512::digest(access_token).to_vec(),
+            Self::P256(_) | Self::Rsa(_) => Sha256::digest(access_token).to_vec(),
+        };
+        b64(&hash[..hash.len() / 2])
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Mock provider
 // ---------------------------------------------------------------------------
 
@@ -53,70 +151,70 @@ struct Grant {
     groups: Option<Vec<String>>,
 }
 
-/// The `groups` claim, as Pocket ID sends it.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct GroupsClaim {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    groups: Option<Vec<String>>,
+/// What the provider does; tests change it through `Mock::st`.
+struct MockState {
+    key: TestKey,
+    kid: String,
+    /// More keys in the JWKS, besides the signing key.
+    extra_keys: Vec<Value>,
+    /// Claims to change in every ID token; `null` removes the claim.
+    overrides: Map<String, Value>,
+    /// What discovery says, if not the default.
+    discovery_issuer: Option<String>,
+    algorithms: Vec<String>,
+    auth_methods: Vec<String>,
+    /// Answer the token request with this status instead.
+    token_status: Option<StatusCode>,
+    /// Sign ID tokens with this key instead (still under `kid`).
+    forged_by: Option<TestKey>,
+    /// Name this key ID in ID tokens instead.
+    token_kid: Option<String>,
+    /// Send ID tokens with `alg: none` and no signature.
+    unsigned: bool,
+    grants: HashMap<String, Grant>,
+    discovery_requests: u32,
+    jwks_requests: u32,
+    token_requests: u32,
 }
-impl AdditionalClaims for GroupsClaim {}
-
-type MockIdToken = IdToken<
-    GroupsClaim,
-    CoreGenderClaim,
-    CoreJweContentEncryptionAlgorithm,
-    CoreJwsSigningAlgorithm,
->;
 
 #[derive(Clone)]
 struct Mock {
     issuer: String,
-    key_pem: Arc<String>,
-    grants: Arc<Mutex<HashMap<String, Grant>>>,
-}
-
-fn ed25519_pem() -> String {
-    let seed = crate::crypto::random_secret::<32>();
-    // PKCS#8 wrapper for a raw Ed25519 private key (RFC 8410).
-    let mut der = vec![
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    der.extend_from_slice(seed.as_ref());
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
-    format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n")
+    state: Arc<Mutex<MockState>>,
 }
 
 impl Mock {
-    fn key(&self) -> CoreEdDsaPrivateSigningKey {
-        CoreEdDsaPrivateSigningKey::from_ed25519_pem(
-            &self.key_pem,
-            Some(JsonWebKeyId::new("k1".into())),
-        )
-        .unwrap()
+    fn st(&self) -> MutexGuard<'_, MockState> {
+        self.state.lock().unwrap()
     }
 
     async fn grant(&self, code: &str, g: Grant) {
-        self.grants.lock().await.insert(code.to_string(), g);
+        self.st().grants.insert(code.to_string(), g);
     }
 }
 
 async fn discovery(State(m): State<Mock>) -> Json<Value> {
+    let mut st = m.st();
+    st.discovery_requests += 1;
     Json(json!({
-        "issuer": m.issuer,
+        "issuer": st.discovery_issuer.clone().unwrap_or_else(|| m.issuer.clone()),
         "authorization_endpoint": format!("{}/authorize", m.issuer),
         "token_endpoint": format!("{}/token", m.issuer),
         "jwks_uri": format!("{}/jwks", m.issuer),
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["EdDSA"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+        "id_token_signing_alg_values_supported": st.algorithms,
+        "token_endpoint_auth_methods_supported": st.auth_methods,
         "code_challenge_methods_supported": ["S256"],
     }))
 }
 
-async fn jwks(State(m): State<Mock>) -> Json<CoreJsonWebKeySet> {
-    Json(CoreJsonWebKeySet::new(vec![m.key().as_verification_key()]))
+async fn jwks(State(m): State<Mock>) -> Json<Value> {
+    let mut st = m.st();
+    st.jwks_requests += 1;
+    let mut keys = vec![st.key.jwk(&st.kid)];
+    keys.extend(st.extra_keys.iter().cloned());
+    Json(json!({ "keys": keys }))
 }
 
 async fn token(
@@ -125,13 +223,25 @@ async fn token(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let bad = |e: &str| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
-    let basic =
-        base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
-    if headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        != Some(&format!("Basic {basic}"))
-    {
+    let mut st = m.st();
+    st.token_requests += 1;
+    if let Some(status) = st.token_status {
+        return (status, Json(json!({ "error": "server_error" }))).into_response();
+    }
+    // client_secret_post when that's all discovery offers, else client_secret_basic.
+    let authenticated = if st.auth_methods == ["client_secret_post"] {
+        headers.get(header::AUTHORIZATION).is_none()
+            && form.get("client_id").map(String::as_str) == Some(CLIENT_ID)
+            && form.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET)
+    } else {
+        let basic = STANDARD.encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            == Some(&format!("Basic {basic}"))
+            && !form.contains_key("client_secret")
+    };
+    if !authenticated {
         return bad("invalid_client");
     }
     if form.get("grant_type").map(String::as_str) != Some("authorization_code")
@@ -140,46 +250,49 @@ async fn token(
     {
         return bad("invalid_request");
     }
-    let Some(g) = m
+    let Some(g) = st
         .grants
-        .lock()
-        .await
         .remove(form.get("code").map(String::as_str).unwrap_or_default())
     else {
         return bad("invalid_grant");
     };
     let verifier = form.get("code_verifier").cloned().unwrap_or_default();
-    let challenge =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
-    if challenge != g.challenge {
+    if b64(Sha256::digest(verifier)) != g.challenge {
         return bad("invalid_grant");
     }
-    let now = chrono::Utc::now();
-    let access = AccessToken::new("access-token".into());
-    let claims = IdTokenClaims::new(
-        IssuerUrl::new(m.issuer.clone()).unwrap(),
-        vec![Audience::new(CLIENT_ID.into())],
-        now + chrono::Duration::minutes(5),
-        now,
-        StandardClaims::new(SubjectIdentifier::new(g.sub))
-            .set_email(Some(EndUserEmail::new(g.email)))
-            .set_preferred_username(g.username.map(EndUserUsername::new)),
-        GroupsClaim { groups: g.groups },
-    )
-    .set_nonce(Some(Nonce::new(g.nonce)));
-    let id_token = MockIdToken::new(
-        claims,
-        &m.key(),
-        CoreJwsSigningAlgorithm::EdDsa,
-        Some(&access),
-        None,
-    )
-    .unwrap();
+    let now = db::now();
+    let access = "access-token";
+    let mut claims = json!({
+        "iss": m.issuer, "aud": CLIENT_ID, "sub": g.sub, "nonce": g.nonce,
+        "iat": now, "exp": now + 300, "email": g.email,
+        "at_hash": st.key.at_hash(access),
+    });
+    if let Some(u) = g.username {
+        claims["preferred_username"] = json!(u);
+    }
+    if let Some(groups) = g.groups {
+        claims["groups"] = json!(groups);
+    }
+    let claims = claims.as_object_mut().unwrap();
+    for (name, value) in &st.overrides {
+        if value.is_null() {
+            claims.remove(name);
+        } else {
+            claims.insert(name.clone(), value.clone());
+        }
+    }
+    let claims = Value::Object(claims.clone());
+    let kid = st.token_kid.clone().unwrap_or_else(|| st.kid.clone());
+    let id_token = if st.unsigned {
+        format!("{}.{}.", b64(r#"{"alg":"none"}"#), b64(claims.to_string()))
+    } else {
+        st.forged_by.as_ref().unwrap_or(&st.key).sign(&kid, &claims)
+    };
     Json(json!({
-        "access_token": access.secret(),
+        "access_token": access,
         "token_type": "Bearer",
         "expires_in": 300,
-        "id_token": id_token.to_string(),
+        "id_token": id_token,
     }))
     .into_response()
 }
@@ -189,8 +302,23 @@ async fn spawn_mock() -> Mock {
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let mock = Mock {
         issuer,
-        key_pem: Arc::new(ed25519_pem()),
-        grants: Arc::default(),
+        state: Arc::new(Mutex::new(MockState {
+            key: TestKey::ed25519(),
+            kid: "k1".into(),
+            extra_keys: vec![],
+            overrides: Map::new(),
+            discovery_issuer: None,
+            algorithms: vec!["EdDSA".into(), "ES256".into(), "RS256".into()],
+            auth_methods: vec!["client_secret_basic".into()],
+            token_status: None,
+            forged_by: None,
+            token_kid: None,
+            unsigned: false,
+            grants: HashMap::new(),
+            discovery_requests: 0,
+            jwks_requests: 0,
+            token_requests: 0,
+        })),
     };
     let app = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -1427,7 +1555,7 @@ async fn users_are_isolated_over_api_keys_and_mcp() {
     h.setup_vault(&sb).await;
     let ca = (header::COOKIE.as_str(), sa.as_str());
     let cb = (header::COOKIE.as_str(), sb.as_str());
-    let today = chrono::Local::now().date_naive().to_string();
+    let today = crate::day::Day::today().to_string();
     assert_eq!(
         put_entry(&h, ca, &today, "alpha-secret").await,
         StatusCode::OK
@@ -1571,4 +1699,204 @@ async fn browsers_revalidate_the_app_and_never_store_the_api() {
         let r = h.get(path, None).await;
         assert_eq!(cache(&r).as_deref(), Some("no-store"), "{path}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The provider and its ID tokens, through the whole flow
+// ---------------------------------------------------------------------------
+
+/// A sign-in round trip with an identity nobody linked: `not_linked` means the
+/// ID token passed every check, `failed` that it didn't.
+async fn sign_in_outcome(h: &Harness) -> String {
+    let r = h
+        .round_trip(json!({ "mode": "login" }), None, "alice")
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert!(session_cookie(&r).is_none());
+    r.location()
+        .strip_prefix("/?sso_error=")
+        .unwrap_or(r.location())
+        .to_string()
+}
+
+#[tokio::test]
+async fn bad_id_tokens_are_rejected() {
+    let h = harness().await;
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+    let now = db::now();
+    let cases: [(&str, &str, Value); 13] = [
+        ("wrong audience", "aud", json!("another-client")),
+        ("another audience too", "aud", json!([CLIENT_ID, "other"])),
+        ("wrong issuer", "iss", json!("https://evil.test")),
+        ("expired", "exp", json!(now - 60)),
+        ("no exp", "exp", Value::Null),
+        ("not valid yet", "nbf", json!(now + 3600)),
+        ("issued in the future", "iat", json!(now + 3600)),
+        ("no iat", "iat", Value::Null),
+        ("wrong nonce", "nonce", json!("not-the-one-sent")),
+        ("no nonce", "nonce", Value::Null),
+        ("no sub", "sub", Value::Null),
+        ("empty sub", "sub", json!("")),
+        ("wrong at_hash", "at_hash", json!("AAAAAAAAAAAAAAAAAAAAAA")),
+    ];
+    for (case, claim, value) in cases {
+        {
+            let mut st = h.mock.st();
+            st.overrides.clear();
+            st.overrides.insert(claim.into(), value);
+        }
+        assert_eq!(sign_in_outcome(&h).await, "failed", "{case}");
+    }
+    h.mock.st().overrides.clear();
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+    assert_eq!(h.state.db.count_users().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn tokens_signed_with_another_key_are_rejected() {
+    let h = harness().await;
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+    // Another key under the published key's ID: the keys are fetched again
+    // (they may have been rotated), still don't verify it, and it fails.
+    let jwks = h.mock.st().jwks_requests;
+    h.mock.st().forged_by = Some(TestKey::ed25519());
+    assert_eq!(sign_in_outcome(&h).await, "failed");
+    assert_eq!(h.mock.st().jwks_requests, jwks + 1);
+    // An unknown key ID, the same.
+    h.mock.st().forged_by = None;
+    h.mock.st().token_kid = Some("k9".into());
+    assert_eq!(sign_in_outcome(&h).await, "failed");
+    assert_eq!(h.mock.st().jwks_requests, jwks + 2);
+    h.mock.st().token_kid = None;
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+}
+
+#[tokio::test]
+async fn rotated_keys_are_fetched_again() {
+    let h = harness().await;
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+    assert_eq!(h.mock.st().jwks_requests, 1);
+    // The provider moves to a new key under a new ID, within the time the
+    // keys are cached.
+    {
+        let mut st = h.mock.st();
+        st.key = TestKey::ed25519();
+        st.kid = "k2".into();
+    }
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+    assert_eq!(h.mock.st().jwks_requests, 2);
+    // And then they're cached again.
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+    assert_eq!(h.mock.st().jwks_requests, 2);
+}
+
+#[tokio::test]
+async fn ecdsa_and_rsa_providers_work() {
+    for key in [TestKey::p256(), TestKey::rsa()] {
+        let h = harness().await;
+        let alg = key.alg();
+        h.mock.st().key = key;
+        assert_eq!(sign_in_outcome(&h).await, "not_linked", "{alg}");
+    }
+}
+
+#[tokio::test]
+async fn unannounced_algorithms_are_rejected() {
+    let h = harness().await;
+    {
+        let mut st = h.mock.st();
+        st.key = TestKey::p256();
+        st.algorithms = vec!["EdDSA".into(), "RS256".into()];
+    }
+    assert_eq!(sign_in_outcome(&h).await, "failed");
+    // `none`, whatever the provider says.
+    let h = harness().await;
+    {
+        let mut st = h.mock.st();
+        st.algorithms = vec!["none".into(), "EdDSA".into()];
+        st.unsigned = true;
+    }
+    assert_eq!(sign_in_outcome(&h).await, "failed");
+}
+
+#[tokio::test]
+async fn a_provider_that_only_takes_client_secret_post_works() {
+    let h = harness().await;
+    h.mock.st().auth_methods = vec!["client_secret_post".into()];
+    assert_eq!(sign_in_outcome(&h).await, "not_linked");
+}
+
+/// The token endpoint refuses: an unknown code, the wrong PKCE verifier, or an error.
+#[tokio::test]
+async fn token_endpoint_refusals() {
+    let h = harness().await;
+    let (flow, state, nonce, challenge) = h.start(json!({ "mode": "login" }), None).await;
+    let grant = Grant {
+        sub: "alice".into(),
+        nonce,
+        challenge,
+        email: "a@example.com".into(),
+        ..Default::default()
+    };
+    h.mock.grant("issued", grant.clone()).await;
+    let r = h.callback(&flow, "never-issued", &state).await;
+    assert_eq!(r.location(), "/?sso_error=failed", "unknown code");
+
+    // The verifier Tidemark sends must match the challenge it sent.
+    let (flow, state, nonce, _) = h.start(json!({ "mode": "login" }), None).await;
+    h.mock
+        .grant(
+            "c2",
+            Grant {
+                nonce,
+                challenge: b64(Sha256::digest("another verifier")),
+                ..grant.clone()
+            },
+        )
+        .await;
+    let r = h.callback(&flow, "c2", &state).await;
+    assert_eq!(r.location(), "/?sso_error=failed", "wrong verifier");
+
+    h.mock.st().token_status = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(sign_in_outcome(&h).await, "failed", "server error");
+    assert_eq!(h.mock.st().token_requests, 3);
+}
+
+#[tokio::test]
+async fn a_discovery_document_for_another_issuer_is_refused() {
+    let h = harness().await;
+    h.mock.st().discovery_issuer = Some("https://evil.test".into());
+    let r = h
+        .post("/api/auth/oidc/start", json!({ "mode": "login" }), None)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.set_cookie(oidc::FLOW_COOKIE).is_none());
+    assert_eq!(h.mock.st().jwks_requests, 0);
+}
+
+#[tokio::test]
+async fn an_unreachable_provider_is_reported() {
+    // Port 9 on loopback: nothing listens there.
+    let h = harness_custom(None, true, |o| o.issuer = "http://127.0.0.1:9".into()).await;
+    let r = h
+        .post("/api/auth/oidc/start", json!({ "mode": "login" }), None)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        r.body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("isn't reachable")),
+        "{:?}",
+        r.body
+    );
+    assert!(r.set_cookie(oidc::FLOW_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn discovery_is_cached() {
+    let h = harness().await;
+    for _ in 0..3 {
+        assert_eq!(sign_in_outcome(&h).await, "not_linked");
+    }
+    assert_eq!(h.mock.st().discovery_requests, 1);
 }

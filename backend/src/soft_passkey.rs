@@ -2,11 +2,11 @@
 //! way a browser and authenticator would, PRF output included, so the passkey
 //! paths can be tested through the real router.
 
-use base64::Engine;
-use openidconnect::{
-    PrivateSigningKey,
-    core::{CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey},
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair},
 };
+use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -73,8 +73,11 @@ impl SoftPasskey {
     /// An RS256 passkey. They all share one key pair, but differ in their ID
     /// and PRF secret.
     pub fn new(cred_id: &[u8]) -> Self {
-        let jwk = serde_json::to_value(signer().as_verification_key()).unwrap();
-        let n = unb64(jwk["n"].as_str().unwrap());
+        let n = signer()
+            .public_key()
+            .modulus()
+            .big_endian_without_leading_zero()
+            .to_vec();
         // {1: 3 (RSA), 3: -257 (RS256), -1: n, -2: e}
         let mut cose = vec![0xA4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00, 0x20];
         cbor_bytes(&mut cose, &n);
@@ -149,8 +152,10 @@ impl SoftPasskey {
         let client = Self::client_data(options, "webauthn.get", origin);
         let mut signed = data.clone();
         signed.extend_from_slice(&Sha256::digest(&client));
-        let sig = signer()
-            .sign(&CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256, &signed)
+        // PKCS#1 v1.5 is deterministic: the same data gets the same signature.
+        let key = signer();
+        let mut sig = vec![0; key.public_modulus_len()];
+        key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), &signed, &mut sig)
             .unwrap();
         json!({
             "id": self.id(), "rawId": self.id(), "type": "public-key", "extensions": {},
@@ -164,6 +169,14 @@ impl SoftPasskey {
     }
 }
 
-fn signer() -> CoreRsaPrivateSigningKey {
-    CoreRsaPrivateSigningKey::from_pem(TEST_RSA_KEY, None).unwrap()
+fn signer() -> RsaKeyPair {
+    let body: String = TEST_RSA_KEY
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .unwrap();
+    // PKCS#1 (`RSA PRIVATE KEY`).
+    RsaKeyPair::from_der(&der).unwrap()
 }

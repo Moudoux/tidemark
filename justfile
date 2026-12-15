@@ -28,8 +28,12 @@ dev: dev-key
 
 # Lint and test everything
 check:
-    cd backend && cargo fmt --check && cargo clippy --locked -- -D warnings && cargo test --locked
+    cd backend && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
     cd frontend && pnpm lint && pnpm build
+
+# Check the backend's dependencies against the RustSec advisory database
+audit:
+    cd backend && cargo audit -D warnings
 
 # Build the multi-arch image locally (not pushed)
 image:

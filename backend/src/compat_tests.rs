@@ -195,3 +195,111 @@ fn stored_passkeys_still_load_and_verify() {
         }
     }
 }
+
+/// What chrono 0.4.45 made of these inputs, before Tidemark moved off it:
+/// `NaiveDate::parse_from_str(s, "%Y-%m-%d")` (every day from a client), then
+/// `NaiveDate::from_str` (days read back from the database), each followed by
+/// `to_string()`, which is what's stored and bound into each entry's sealing.
+const CHRONO_DAYS: &[(&str, Option<&str>, Option<&str>)] = &[
+    ("2026-12-15", Some("2026-12-15"), Some("2026-12-15")),
+    ("2026-1-5", Some("2026-01-05"), Some("2026-01-05")),
+    (" 2026-01-05", Some("2026-01-05"), Some("2026-01-05")),
+    ("2026- 01-05", Some("2026-01-05"), Some("2026-01-05")),
+    ("2026 -01-05", None, Some("2026-01-05")),
+    ("2026-01-05 ", None, Some("2026-01-05")),
+    ("\t2026-01-05", Some("2026-01-05"), Some("2026-01-05")),
+    ("+2026-01-05", Some("2026-01-05"), Some("2026-01-05")),
+    ("-0001-01-01", Some("-0001-01-01"), Some("-0001-01-01")),
+    ("-1-01-01", Some("-0001-01-01"), Some("-0001-01-01")),
+    ("0000-02-29", Some("0000-02-29"), Some("0000-02-29")),
+    ("0001-01-01", Some("0001-01-01"), Some("0001-01-01")),
+    ("10000-01-01", None, None),
+    ("+10000-01-01", Some("+10000-01-01"), Some("+10000-01-01")),
+    ("+012345-06-07", Some("+12345-06-07"), Some("+12345-06-07")),
+    ("2026-02-29", None, None),
+    ("2024-02-29", Some("2024-02-29"), Some("2024-02-29")),
+    ("26-01-05", Some("0026-01-05"), Some("0026-01-05")),
+    ("2026-001-05", None, None),
+    ("2026-13-01", None, None),
+    ("2026-00-10", None, None),
+    ("2026-01-00", None, None),
+    ("2026-01-32", None, None),
+    ("", None, None),
+    (
+        "+262142-12-31",
+        Some("+262142-12-31"),
+        Some("+262142-12-31"),
+    ),
+    ("+262143-01-01", None, None),
+    (
+        "-262143-01-01",
+        Some("-262143-01-01"),
+        Some("-262143-01-01"),
+    ),
+    ("-262144-12-31", None, None),
+    ("2026-01-05T00", None, None),
+    ("2026-1-05x", None, None),
+    ("2026--1-05", None, None),
+    ("2026-+1-05", None, None),
+    ("+-2026-01-05", None, None),
+    ("2026-01-5", Some("2026-01-05"), Some("2026-01-05")),
+    ("2026/01/05", None, None),
+    ("\u{3000}2026-01-05", Some("2026-01-05"), Some("2026-01-05")),
+    ("2026-\u{a0}01-05", Some("2026-01-05"), Some("2026-01-05")),
+    ("99999-01-01", None, None),
+    ("+99999999999999999999-01-01", None, None),
+    ("1900-01-01", Some("1900-01-01"), Some("1900-01-01")),
+    ("9999-12-31", Some("9999-12-31"), Some("9999-12-31")),
+];
+
+#[test]
+fn days_read_and_write_as_chrono_did() {
+    use crate::day::Day;
+    for &(input, strict, lenient) in CHRONO_DAYS {
+        let got = Day::parse(input).map(|d| d.to_string());
+        assert_eq!(got.as_deref(), strict, "parse {input:?}");
+        let got = input.parse::<Day>().ok().map(|d| d.to_string());
+        assert_eq!(got.as_deref(), lenient, "from_str {input:?}");
+    }
+    // `%A` and `num_days_from_monday`, from 2026-12-14 (a Monday).
+    let monday = Day::from_ymd(2026, 12, 14).unwrap();
+    for (i, name) in [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = monday.plus_days(i as i64);
+        assert_eq!(d.weekday_name(), name);
+        assert_eq!(usize::from(d.weekday_from_monday()), i);
+    }
+    let d = Day::parse("2024-02-28").unwrap();
+    assert_eq!(d.plus_days(1).to_string(), "2024-02-29");
+    assert_eq!(d.plus_days(2).to_string(), "2024-03-01");
+    assert_eq!(d.minus_days(365).to_string(), "2023-02-28");
+    assert_eq!(d.plus_days(2).minus_days(366).to_string(), "2023-03-01");
+    assert_eq!(d.plus_days(2).days_since(d), 2);
+    assert_eq!(d.days_since(d.plus_days(2)), -2);
+}
+
+#[test]
+fn export_timestamps_are_written_as_chrono_did() {
+    use crate::day::rfc3339_at;
+    // chrono's `Utc.timestamp_opt(secs, nanos).to_rfc3339()`.
+    for (nanos, expected) in [
+        (0, "2026-12-11T14:40:00+00:00"),
+        (123_000_000, "2026-12-11T14:40:00.123+00:00"),
+        (123_456_000, "2026-12-11T14:40:00.123456+00:00"),
+        (123_456_789, "2026-12-11T14:40:00.123456789+00:00"),
+        (100, "2026-12-11T14:40:00.000000100+00:00"),
+        (1_000_000, "2026-12-11T14:40:00.001+00:00"),
+    ] {
+        assert_eq!(rfc3339_at(1_797_000_000, nanos), expected);
+    }
+}

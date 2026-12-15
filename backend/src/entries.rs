@@ -5,13 +5,13 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use chrono::{Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     AppState,
     auth::AuthUser,
+    day::{self, Day},
     db::EntryRow,
     error::{AppError, AppResult},
     keys::Permissions,
@@ -133,9 +133,9 @@ pub struct Entry {
     pub updated_at: i64,
 }
 
-pub fn parse_day(s: &str) -> AppResult<NaiveDate> {
-    NaiveDate::parse_from_str(s, "%Y-%m-%d")
-        .map_err(|_| AppError::BadRequest(format!("'{s}' is not a date (expected YYYY-MM-DD)")))
+pub fn parse_day(s: &str) -> AppResult<Day> {
+    Day::parse(s)
+        .ok_or_else(|| AppError::BadRequest(format!("'{s}' is not a date (expected YYYY-MM-DD)")))
 }
 
 pub(crate) fn entry_aad(user_id: &str, day: &str) -> String {
@@ -163,8 +163,8 @@ fn open(key: &UserKey, user_id: &str, row: EntryRow) -> AppResult<Entry> {
 
 /// Today on the server, which history windows count from (never the client's
 /// idea of today, which it could move).
-fn server_today() -> NaiveDate {
-    Local::now().date_naive()
+fn server_today() -> Day {
+    Day::today()
 }
 
 /// What the caller may see of a stored entry.
@@ -176,8 +176,8 @@ fn shown(perms: &Permissions, mut e: Entry) -> Entry {
 pub async fn load_range(
     state: &AppState,
     auth: &AuthUser,
-    from: NaiveDate,
-    to: NaiveDate,
+    from: Day,
+    to: Day,
 ) -> AppResult<Vec<Entry>> {
     let perms = auth.permissions();
     let key = vault::key_for(state, &auth.user_id).await?;
@@ -195,7 +195,7 @@ pub async fn load_range(
 }
 
 /// The whole stored entry, whatever the caller may see. Never return it.
-async fn load_stored(state: &AppState, user_id: &str, day: NaiveDate) -> AppResult<Option<Entry>> {
+async fn load_stored(state: &AppState, user_id: &str, day: Day) -> AppResult<Option<Entry>> {
     let key = vault::key_for(state, user_id).await?;
     match state.db.get_entry(user_id, &day.to_string()).await? {
         Some(r) => Ok(Some(open(&key, user_id, r)?)),
@@ -203,11 +203,7 @@ async fn load_stored(state: &AppState, user_id: &str, day: NaiveDate) -> AppResu
     }
 }
 
-pub async fn load_one(
-    state: &AppState,
-    auth: &AuthUser,
-    day: NaiveDate,
-) -> AppResult<Option<Entry>> {
+pub async fn load_one(state: &AppState, auth: &AuthUser, day: Day) -> AppResult<Option<Entry>> {
     let perms = auth.permissions();
     let stored = load_stored(state, &auth.user_id, day).await?;
     if !perms.sees_day(day, server_today()) {
@@ -217,7 +213,7 @@ pub async fn load_one(
 }
 
 /// Refuse a change to a day the caller can't see.
-fn check_day(perms: &Permissions, day: NaiveDate) -> AppResult<()> {
+fn check_day(perms: &Permissions, day: Day) -> AppResult<()> {
     if perms.sees_day(day, server_today()) {
         return Ok(());
     }
@@ -232,7 +228,7 @@ fn check_day(perms: &Permissions, day: NaiveDate) -> AppResult<()> {
 pub async fn save(
     state: &AppState,
     auth: &AuthUser,
-    day: NaiveDate,
+    day: Day,
     mut data: EntryData,
 ) -> AppResult<Entry> {
     auth.require_write()?;
@@ -266,7 +262,7 @@ pub async fn save(
 }
 
 /// Delete a day. A key that can't see all of it can't delete it.
-pub async fn remove(state: &AppState, auth: &AuthUser, day: NaiveDate) -> AppResult<()> {
+pub async fn remove(state: &AppState, auth: &AuthUser, day: Day) -> AppResult<()> {
     auth.require_write()?;
     let perms = auth.permissions();
     check_day(&perms, day)?;
@@ -300,9 +296,9 @@ pub async fn logged_days(state: &AppState, auth: &AuthUser) -> AppResult<Vec<Str
 pub async fn summarize(
     state: &AppState,
     auth: &AuthUser,
-    from: NaiveDate,
-    to: NaiveDate,
-    today: NaiveDate,
+    from: Day,
+    to: Day,
+    today: Day,
 ) -> AppResult<Summary> {
     let perms = auth.permissions();
     let from = match perms.since(server_today()) {
@@ -321,25 +317,21 @@ pub async fn summarize(
 }
 
 /// Resolve an optional `[from, to]` with sensible defaults (last 30 days).
-pub fn resolve_range(
-    from: Option<&str>,
-    to: Option<&str>,
-    today: NaiveDate,
-) -> AppResult<(NaiveDate, NaiveDate)> {
+pub fn resolve_range(from: Option<&str>, to: Option<&str>, today: Day) -> AppResult<(Day, Day)> {
     let to = match to {
         Some(s) => parse_day(s)?,
         None => today,
     };
     let from = match from {
         Some(s) => parse_day(s)?,
-        None => to - Duration::days(29),
+        None => to.minus_days(29),
     };
     if from > to {
         return Err(AppError::BadRequest(
             "'from' must be on or before 'to'".into(),
         ));
     }
-    if (to - from).num_days() > 3700 {
+    if to.days_since(from) > 3700 {
         return Err(AppError::BadRequest(
             "range is limited to about 10 years".into(),
         ));
@@ -347,10 +339,10 @@ pub fn resolve_range(
     Ok((from, to))
 }
 
-pub fn today_or(s: Option<&str>) -> AppResult<NaiveDate> {
+pub fn today_or(s: Option<&str>) -> AppResult<Day> {
     match s {
         Some(s) => parse_day(s),
-        None => Ok(Local::now().date_naive()),
+        None => Ok(Day::today()),
     }
 }
 
@@ -422,12 +414,12 @@ pub async fn summary(
 
 pub async fn export(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<Value>> {
     auth.require_session()?;
-    let from = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-    let to = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+    let from = Day::from_ymd(1900, 1, 1).unwrap();
+    let to = Day::from_ymd(9999, 12, 31).unwrap();
     let entries = load_range(&state, &auth, from, to).await?;
     Ok(Json(json!({
         "app": "tidemark",
-        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "exported_at": day::now_rfc3339(),
         "entries": entries,
     })))
 }

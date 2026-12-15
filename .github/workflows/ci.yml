@@ -16,15 +16,34 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # The Rust version and components come from rust-toolchain.toml.
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
       - run: cargo fmt --check
-      - run: cargo clippy --locked -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      # `cargo` itself comes from rustup, which follows rust-toolchain.toml.
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      # A pinned cargo-audit, as a prebuilt binary. It fetches the current
+      # RustSec advisory database on every run; backend/.cargo/audit.toml
+      # lists the advisories judged not to apply, each with its reason.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+      - run: cargo audit -D warnings
 
   frontend:
     runs-on: ubuntu-latest

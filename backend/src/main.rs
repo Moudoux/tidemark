@@ -6,6 +6,7 @@ mod auth;
 mod compat_tests;
 mod config;
 mod crypto;
+mod day;
 mod db;
 mod entries;
 mod error;
@@ -238,7 +239,6 @@ fn harden_process() {
 }
 
 async fn serve() -> Result<()> {
-    harden_process();
     let config = Config::from_env()?;
     let cipher = Cipher::from_encoded(&Config::encryption_key()?)?;
     let db = Db::connect(&config.database_url).await?;
@@ -365,14 +365,25 @@ fn usage() {
     );
 }
 
+/// rustls with aws-lc-rs, for every TLS connection (the OpenID provider,
+/// Postgres): its defaults offer the post-quantum X25519MLKEM768 key exchange
+/// first. Nothing else is compiled in, so nothing can pick ring or OpenSSL.
+pub(crate) fn install_tls_provider() {
+    // Err only if a provider is already installed, which is then this one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_tls_provider();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "tidemark=info,tower_http=warn".into()),
         )
         .init();
+    // Every command handles keys (the server key, a new one, users' data keys).
+    harden_process();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

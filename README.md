@@ -55,7 +55,7 @@ Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`, `OIDC_CLIENT_SECRET`) 
 | `TIDEMARK_OIDC_CLIENT_SECRET` / `_FILE` | — | Client secret (required with an issuer; Tidemark is a confidential client) |
 | `TIDEMARK_OIDC_SCOPES` | `openid profile email` | Space- or comma-separated scopes. `openid` is always included. |
 | `TIDEMARK_OIDC_PROVIDER_NAME` | `SSO` | Name on the buttons: "Sign in with *name*" |
-| `TIDEMARK_OIDC_CA_FILE` | — | PEM file with extra CA certificates to trust, *in addition to* the built-in roots, when talking to the issuer (for a private CA) |
+| `TIDEMARK_OIDC_CA_FILE` | — | PEM file with extra CA certificates to trust, *in addition to* the system's roots, when talking to the issuer (for a private CA) |
 | `TIDEMARK_OIDC_AUTO_REGISTER` | `false` | `true`: a sign-in by an identity nobody has linked yet creates a new account for it, with its own empty diary. Never creates the first account. |
 | `TIDEMARK_OIDC_ALLOWED_GROUPS` | — | Comma-separated group names. If set, every single sign-on (sign-in, linking, setup, auto-registration) needs at least one of them in the ID token's `groups` claim, and the `groups` scope is requested. |
 | `TIDEMARK_STATIC_DIR` | `./static` (`/app/static` in Docker) | Built frontend |
@@ -64,7 +64,7 @@ Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`, `OIDC_CLIENT_SECRET`) 
 
 ## Single sign-on (OpenID Connect)
 
-Tidemark works with any OpenID Connect provider. It uses the authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client, discovers the endpoints from `<issuer>/.well-known/openid-configuration`, and checks the ID token's signature against the provider's keys plus `iss`, `aud`, `exp` and `nonce`.
+Tidemark works with any OpenID Connect provider. It uses the authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client, discovers the endpoints from `<issuer>/.well-known/openid-configuration`, and checks the ID token's signature against the provider's keys (fetched again when a token names a key it doesn't know, so key rotation just works), its algorithm (one the provider announces: RS256/384/512, PS256/384/512, ES256/384, EdDSA, or HS256/384/512 with the client secret), and `iss`, `aud`, `exp`, `nbf`, `iat`, `nonce` and `at_hash`.
 
 1. In the provider, create a client (confidential, with a secret) with this callback URL:
    `https://<your Tidemark origin>/api/auth/oidc/callback`, and allow the scopes `openid profile email`.
@@ -165,7 +165,7 @@ The first start of a version that seals the data keys with the server key as wel
 ## Security model
 
 - **Login**: WebAuthn discoverable credentials, with user verification required, via [webauthn-rs](https://github.com/kanidm/webauthn-rs). Challenges never leave the server.
-- **Single sign-on**: OpenID Connect via [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs) over rustls. State, nonce and the PKCE verifier travel in a short-lived (10 minute) `HttpOnly`, `SameSite=Lax` cookie, sealed with the server key and scoped to the callback path. It's `Lax` so it survives the redirect back from the provider. Identities are keyed by (issuer, `sub`) and must be linked explicitly, unless auto-registration is on, in which case an unknown identity gets a *new* account and never an existing one. `TIDEMARK_OIDC_ALLOWED_GROUPS` can require group membership for every single sign-on. How you sign in never affects encryption.
+- **Single sign-on**: OpenID Connect with a small client of its own (`backend/src/oidc/client.rs`) on reqwest, verifying ID tokens with [jsonwebtoken](https://github.com/Keats/jsonwebtoken). Redirects are never followed, so the client secret and codes only go to the discovered endpoints. State, nonce and the PKCE verifier travel in a short-lived (10 minute) `HttpOnly`, `SameSite=Lax` cookie, sealed with the server key and scoped to the callback path. It's `Lax` so it survives the redirect back from the provider. Identities are keyed by (issuer, `sub`) and must be linked explicitly, unless auto-registration is on, in which case an unknown identity gets a *new* account and never an existing one. `TIDEMARK_OIDC_ALLOWED_GROUPS` can require group membership for every single sign-on. How you sign in never affects encryption.
 - **Accounts**: each account's entries, passkeys, API keys, sessions and SSO links are scoped to it in every query, and each entry is also encrypted with its user and date as associated data, so rows can't be moved between accounts.
 - **Sessions**: a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie, stored server-side only as a SHA-256 hash. State-changing requests with a foreign `Origin` are rejected.
 - **API keys**: `tdm_` plus 256 random bits, stored only as a SHA-256 hash, expiring, revocable, and limited per key (read or read & write, fields, history window). The limits are enforced where entries are read and written, so REST and MCP can't differ, and stored limits that can't be read mean no access.
@@ -174,18 +174,20 @@ The first start of a version that seals the data keys with the server key as wel
 - **Diary encryption**: each user's entries are sealed with XChaCha20-Poly1305 under that user's own random data key. The data key is stored only wrapped by keys derived from a passkey's PRF output (HKDF), a passphrase (Argon2id, 64 MiB) or a recovery code (160 bits), and sealed again with the server key. It is held in memory only while unlocked. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. Failed unlocks are rate-limited per user. See [docs/encryption-design.md](docs/encryption-design.md).
 - **Server key**: stored passkeys, linked accounts' emails, the single sign-on flow cookie and the outer layer of every wrapped data key are sealed with the server key from `TIDEMARK_ENCRYPTION_KEY`. At startup Tidemark refuses to run with the wrong key, and warns if other users can read the key file.
 - **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, which tool or route each key called and when, and the issuer and subject ID of a linked single sign-on account.
+- **TLS** (to the OpenID provider and Postgres): rustls with the aws-lc-rs provider, which offers the post-quantum hybrid key exchange X25519MLKEM768 first. No OpenSSL or ring is built in.
 - **Threat model**: a stolen disk, database or backup can't reveal mood scores, tags or any text, even together with the server key (though with it, weak passphrases can be guessed offline). Someone who controls the *running* server while you're unlocked can, because the server has to decrypt entries to show them to you and to the MCP tools. On a small server, use zram or no swap so keys in memory can't be paged to disk; the process already refuses core dumps.
 
 **Back up** `data/` (or your Postgres database) **and** the server key file (kept somewhere else), and make sure every user has kept their recovery code.
 
 ## Development
 
-Requires Rust (stable), Node 24+ and pnpm, plus optionally `just` and `watchexec`.
+Requires Rust (the version in `rust-toolchain.toml`, which rustup installs by itself) with a C compiler for AWS-LC, Node 24+ and pnpm, plus optionally `just`, `watchexec` and `cargo-audit`.
 
 ```sh
 cp .env.example .env
 just dev      # backend on :8080 + Vite on :5173 with proxy; open http://localhost:5173
 just check    # fmt, clippy, tests, lint, build
+just audit    # cargo audit against the RustSec advisory database
 just image    # multi-arch Docker build
 ```
 
@@ -197,7 +199,9 @@ Layout:
 backend/    Rust (axum, sqlx Any: SQLite/Postgres, webauthn-rs, XChaCha20-Poly1305)
   src/auth.rs     passkeys, sessions, sign-in links, API-key sign-in
   src/keys.rs     API keys and what each may see and do
-  src/oidc.rs     single sign-on (OpenID Connect)
+  src/oidc.rs     single sign-on (OpenID Connect): flows, linking, accounts
+  src/oidc/client.rs  discovery, keys, token exchange, ID token checks
+  src/day.rs      calendar days, formatted as stored
   src/vault.rs    per-user data keys: unlock with passkey PRF, passphrase or recovery code
   src/entries.rs  diary CRUD + encryption, applying each key's limits
   src/stats.rs    insights & streaks

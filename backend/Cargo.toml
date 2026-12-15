@@ -2,36 +2,57 @@
 name = "tidemark"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 
+# Default features are off everywhere: only what Tidemark uses is built.
 [dependencies]
-anyhow = "1.0.105"
+anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
 # `zeroize` wipes keys from memory. It's off by default in both argon2 and
 # chacha20poly1305 (which always did it before 0.11).
-argon2 = { version = "0.6", features = ["zeroize"] }
-axum = "0.8"
-axum-extra = { version = "0.12.6", features = ["cookie"] }
-base64 = "0.23.1"
-chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
-hex = "0.4.3"
-hkdf = "0.13"
-libc = "0.2"
-openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "rustls-tls"] }
-rand = "0.10"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.157"
-sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "tls-rustls", "migrate"] }
-thiserror = "2.0.21"
-time = "0.3"
-tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.7.1", features = ["fs", "trace", "set-header", "limit"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-url = "2.5.9"
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
-webauthn-rs = { version = "0.6", features = ["conditional-ui"] }
-zeroize = "1"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json", "query", "matched-path", "original-uri", "tracing"] }
+axum-extra = { version = "0.12.6", default-features = false, features = ["cookie"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+hex = { version = "0.4.3", default-features = false, features = ["std"] }
+hkdf = { version = "0.13.0", default-features = false }
+# Only for the server's time zone (`TZ`, else /etc/localtime), which "today"
+# is counted in. The calendar itself is `time` (day.rs).
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+# Verifies OpenID Connect ID tokens (oidc/client.rs), with aws-lc-rs.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
+# prctl(PR_SET_DUMPABLE) at startup.
+libc = { version = "0.2.191", default-features = false }
+rand = { version = "0.10.4", default-features = false, features = ["sys_rng"] }
+# The OpenID Connect client. TLS through rustls, with the aws-lc-rs provider
+# installed at startup (main.rs).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+# aws-lc-rs, so the post-quantum X25519MLKEM768 key exchange comes first.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.3", default-features = false }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres", "tls-rustls-aws-lc-rs", "migrate"] }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+# Calendar days. `large-dates` covers every year chrono accepted.
+time = { version = "0.3.55", default-features = false, features = ["std", "large-dates"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["fs", "trace", "set-header", "limit"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "std", "smallvec", "tracing-log"] }
+url = { version = "2.5.9", default-features = false, features = ["std"] }
+uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "serde"] }
+webauthn-rs = { version = "0.6.2", default-features = false, features = ["conditional-ui"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+# Signing keys for the mock OpenID provider (oidc_tests.rs). Already in the
+# tree through rustls and jsonwebtoken.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+axum = { version = "0.8.9", default-features = false, features = ["form"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

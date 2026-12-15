@@ -5,7 +5,6 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use chrono::{Duration, Local};
 use serde_json::{Value, json};
 
 use crate::oidc_tests::{
@@ -21,7 +20,7 @@ pub(crate) async fn user(h: &Harness) -> String {
 }
 
 pub(crate) fn days_ago(n: i64) -> String {
-    (Local::now().date_naive() - Duration::days(n)).to_string()
+    crate::day::Day::today().minus_days(n).to_string()
 }
 
 pub(crate) fn full_entry() -> Value {

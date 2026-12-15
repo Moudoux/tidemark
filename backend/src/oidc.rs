@@ -2,8 +2,9 @@
 //!
 //! Authorization code flow with PKCE (S256), `state` and `nonce`, as a
 //! confidential client. Endpoints come from `<issuer>/.well-known/openid-configuration`;
-//! the ID token's signature (against the provider's JWKS), `iss`, `aud`, `exp`
-//! and `nonce` are checked by the `openidconnect` crate.
+//! the ID token's signature (against the provider's JWKS, fetched again when
+//! it names a key that isn't known), algorithm, `iss`, `aud`, `exp`, `nbf`,
+//! `iat`, `nonce` and `at_hash` are checked in `oidc/client.rs`.
 //!
 //! An identity is keyed by (issuer, `sub`) and only signs in to the account it
 //! was explicitly linked to: from Settings while signed in, or by first-run
@@ -12,12 +13,8 @@
 //! data key, which only a passkey (PRF), passphrase or recovery code opens
 //! (`vault.rs`).
 
-use std::{
-    fs,
-    time::{Duration, Instant},
-};
+mod client;
 
-use anyhow::{Context, anyhow, bail};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -26,26 +23,15 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use base64::Engine;
-use openidconnect::{
-    AccessTokenHash, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret,
-    CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, IssuerUrl, Nonce,
-    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
-    core::{
-        CoreAuthenticationFlow, CoreClient, CoreClientAuthMethod, CoreIdTokenClaims,
-        CoreProviderMetadata,
-    },
-    reqwest,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
     AppState,
     auth::{self, AuthUser, MaybeAuth},
     config::OidcConfig,
-    crypto::ct_eq,
+    crypto::{ct_eq, random_token},
     db::{self, NewIdentity, Removal, User},
     error::{AppError, AppResult},
 };
@@ -57,16 +43,6 @@ pub const FLOW_COOKIE: &str = "tidemark_oidc";
 pub const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
 const FLOW_AAD: &str = "oidc-flow:v1";
 const FLOW_TTL_SECS: i64 = 600;
-const DISCOVERY_TTL: Duration = Duration::from_secs(600);
-
-type Client = CoreClient<
-    EndpointSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointMaybeSet,
-    EndpointMaybeSet,
->;
 
 // ---------------------------------------------------------------------------
 // Talking to the provider
@@ -74,11 +50,7 @@ type Client = CoreClient<
 
 pub struct Provider {
     cfg: OidcConfig,
-    http: reqwest::Client,
-    redirect: RedirectUrl,
-    /// Discovery document + JWKS. Fetched lazily, so Tidemark (and passkey
-    /// sign-in) still starts when the provider is down.
-    cache: Mutex<Option<(Instant, CoreProviderMetadata)>>,
+    client: client::Client,
 }
 
 /// A verified identity from an ID token.
@@ -95,54 +67,11 @@ pub struct Verified {
     pub groups: Vec<String>,
 }
 
-/// Read the `groups` claim from an ID token whose signature and claims were
-/// already verified. Accepts an array of names or a single string.
-fn groups_claim(compact_jwt: &str) -> Vec<String> {
-    let payload = compact_jwt
-        .split('.')
-        .nth(1)
-        .and_then(|p| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(p)
-                .ok()
-        })
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    match payload.as_ref().and_then(|p| p.get("groups")) {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        Some(Value::String(g)) => vec![g.clone()],
-        _ => vec![],
-    }
-}
-
 impl Provider {
     pub fn new(cfg: &OidcConfig, redirect_url: String) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            // Following redirects would open the client up to SSRF.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .user_agent(concat!("Tidemark/", env!("CARGO_PKG_VERSION")));
-        if let Some(path) = &cfg.ca_file {
-            let pem = fs::read(path)
-                .with_context(|| format!("reading TIDEMARK_OIDC_CA_FILE ({})", path.display()))?;
-            let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                .with_context(|| format!("parsing {} as PEM certificates", path.display()))?;
-            if certs.is_empty() {
-                bail!("{} contains no PEM certificates", path.display());
-            }
-            // Added to the built-in roots, not instead of them.
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
         Ok(Self {
             cfg: cfg.clone(),
-            http: builder.build().context("building the OpenID HTTP client")?,
-            redirect: RedirectUrl::new(redirect_url).context("bad OpenID redirect URL")?,
-            cache: Mutex::new(None),
+            client: client::Client::new(cfg, redirect_url)?,
         })
     }
 
@@ -160,64 +89,18 @@ impl Provider {
             || groups.iter().any(|g| self.cfg.allowed_groups.contains(g))
     }
 
-    async fn metadata(&self, refresh: bool) -> anyhow::Result<CoreProviderMetadata> {
-        let mut cache = self.cache.lock().await;
-        if !refresh
-            && let Some((at, md)) = cache.as_ref()
-            && at.elapsed() < DISCOVERY_TTL
-        {
-            return Ok(md.clone());
-        }
-        let issuer = IssuerUrl::new(self.cfg.issuer.clone()).context("bad issuer URL")?;
-        let md = CoreProviderMetadata::discover_async(issuer, &self.http)
-            .await
-            .with_context(|| format!("OpenID discovery for {} failed", self.cfg.issuer))?;
-        *cache = Some((Instant::now(), md.clone()));
-        Ok(md)
-    }
-
-    fn client(&self, md: CoreProviderMetadata) -> Client {
-        // client_secret_basic is the spec default; use _post if that's all the provider offers.
-        let auth_type = match md.token_endpoint_auth_methods_supported() {
-            Some(m)
-                if !m.contains(&CoreClientAuthMethod::ClientSecretBasic)
-                    && m.contains(&CoreClientAuthMethod::ClientSecretPost) =>
-            {
-                AuthType::RequestBody
-            }
-            _ => AuthType::BasicAuth,
-        };
-        CoreClient::from_provider_metadata(
-            md,
-            ClientId::new(self.cfg.client_id.clone()),
-            Some(ClientSecret::new(self.cfg.client_secret.clone())),
-        )
-        .set_redirect_uri(self.redirect.clone())
-        .set_auth_type(auth_type)
-    }
-
     /// Build the provider's authorization URL and the secrets to remember.
     async fn begin(&self) -> anyhow::Result<(String, Pending)> {
-        let client = self.client(self.metadata(false).await?);
-        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut req = client.authorize_url(
-            CoreAuthenticationFlow::AuthorizationCode,
-            CsrfToken::new_random,
-            Nonce::new_random,
-        );
-        // `openid` is added by the crate itself.
-        for s in self.cfg.scopes.iter().filter(|s| *s != "openid") {
-            req = req.add_scope(Scope::new(s.clone()));
-        }
-        let (url, state, nonce) = req.set_pkce_challenge(challenge).url();
-        Ok((
-            url.to_string(),
-            Pending {
-                state: state.secret().clone(),
-                nonce: nonce.secret().clone(),
-                verifier: verifier.secret().clone(),
-            },
-        ))
+        let pending = Pending {
+            state: random_token(32),
+            nonce: random_token(32),
+            verifier: random_token(32),
+        };
+        let url = self
+            .client
+            .authorize_url(&pending.state, &pending.nonce, &pending.verifier)
+            .await?;
+        Ok((url, pending))
     }
 
     /// Exchange the code (with the PKCE verifier) and verify the ID token.
@@ -227,58 +110,19 @@ impl Provider {
         verifier: String,
         nonce: &str,
     ) -> anyhow::Result<Verified> {
-        let client = self.client(self.metadata(false).await?);
-        let token = client
-            .exchange_code(AuthorizationCode::new(code))
-            .context("provider has no token endpoint")?
-            .set_pkce_verifier(PkceCodeVerifier::new(verifier))
-            .request_async(&self.http)
-            .await
-            .map_err(|e| anyhow!("token exchange failed: {e}"))?;
-        let id_token = token.id_token().context("provider returned no ID token")?;
-        let nonce = Nonce::new(nonce.to_string());
-
-        let verify = |client: &Client| -> Result<CoreIdTokenClaims, ClaimsVerificationError> {
-            let verifier = client.id_token_verifier();
-            let claims = id_token.claims(&verifier, &nonce)?.clone();
-            // If the token carries an access-token hash, make sure it matches.
-            if let Some(expected) = claims.access_token_hash() {
-                let alg = id_token
-                    .signing_alg()
-                    .map_err(ClaimsVerificationError::SignatureVerification)?;
-                let key = id_token
-                    .signing_key(&verifier)
-                    .map_err(ClaimsVerificationError::SignatureVerification)?;
-                let actual = AccessTokenHash::from_token(token.access_token(), alg, key)
-                    .map_err(|e| ClaimsVerificationError::Other(e.to_string()))?;
-                if actual != *expected {
-                    return Err(ClaimsVerificationError::Other(
-                        "access token hash mismatch".into(),
-                    ));
-                }
-            }
-            Ok(claims)
-        };
-
-        let claims = match verify(&client) {
-            Ok(c) => c,
-            // The provider may have rotated its signing keys: refetch the JWKS once.
-            Err(ClaimsVerificationError::SignatureVerification(_)) => {
-                let fresh = self.client(self.metadata(true).await?);
-                verify(&fresh).map_err(|e| anyhow!("ID token rejected: {e}"))?
-            }
-            Err(e) => bail!("ID token rejected: {e}"),
-        };
-
-        let email = claims.email().map(|e| e.as_str().to_string());
-        let username = claims.preferred_username().map(|u| u.as_str().to_string());
-        let name = claims
-            .name()
-            .and_then(|n| n.get(None))
-            .map(|n| n.as_str().to_string());
+        let claims = self.client.exchange(&code, &verifier, nonce).await?;
+        let groups = claims.groups();
+        let client::Claims {
+            iss,
+            sub,
+            preferred_username: username,
+            email,
+            name,
+            ..
+        } = claims;
         Ok(Verified {
-            issuer: claims.issuer().as_str().to_string(),
-            subject: claims.subject().as_str().to_string(),
+            issuer: iss,
+            subject: sub,
             label: email
                 .clone()
                 .or_else(|| username.clone())
@@ -287,7 +131,7 @@ impl Provider {
             name,
             username,
             email,
-            groups: groups_claim(&id_token.to_string()),
+            groups,
         })
     }
 }
@@ -845,22 +689,5 @@ mod tests {
         );
         assert_eq!(username_base(&verified(None, None, "@@@")), "user");
         assert_eq!(clean_username(&"a".repeat(100)).len(), 48);
-    }
-
-    #[test]
-    fn groups_claim_parsing() {
-        let enc = |v: Value| {
-            format!(
-                "h.{}.s",
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
-            )
-        };
-        assert_eq!(
-            groups_claim(&enc(json!({ "groups": ["a", "b"] }))),
-            ["a", "b"]
-        );
-        assert_eq!(groups_claim(&enc(json!({ "groups": "a" }))), ["a"]);
-        assert!(groups_claim(&enc(json!({}))).is_empty());
-        assert!(groups_claim("garbage").is_empty());
     }
 }

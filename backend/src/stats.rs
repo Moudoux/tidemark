@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
-use crate::entries::{Entry, Sentiment};
+use crate::{
+    day::Day,
+    entries::{Entry, Sentiment},
+};
 
 #[derive(Serialize, Default, Debug)]
 pub struct Averages {
@@ -108,17 +110,17 @@ fn tag_stats(entries: &[Entry], pick: impl Fn(&Entry) -> &Vec<String>) -> Vec<Ta
 }
 
 /// `days` is every logged date (sorted ascending), used for streaks.
-pub fn streaks(days: &[String], today: NaiveDate) -> (usize, usize) {
-    let set: HashSet<NaiveDate> = days.iter().filter_map(|d| d.parse().ok()).collect();
-    let mut sorted: Vec<NaiveDate> = set.iter().copied().collect();
+pub fn streaks(days: &[String], today: Day) -> (usize, usize) {
+    let set: HashSet<Day> = days.iter().filter_map(|d| d.parse().ok()).collect();
+    let mut sorted: Vec<Day> = set.iter().copied().collect();
     sorted.sort();
 
     let mut longest = 0;
     let mut run = 0;
-    let mut prev: Option<NaiveDate> = None;
+    let mut prev: Option<Day> = None;
     for d in &sorted {
         run = match prev {
-            Some(p) if *d - p == Duration::days(1) => run + 1,
+            Some(p) if d.days_since(p) == 1 => run + 1,
             _ => 1,
         };
         longest = longest.max(run);
@@ -129,22 +131,22 @@ pub fn streaks(days: &[String], today: NaiveDate) -> (usize, usize) {
     let mut cursor = if set.contains(&today) {
         today
     } else {
-        today - Duration::days(1)
+        today.minus_days(1)
     };
     let mut current = 0;
     while set.contains(&cursor) {
         current += 1;
-        cursor -= Duration::days(1);
+        cursor = cursor.minus_days(1);
     }
     (current, longest)
 }
 
 pub fn summarize(
     entries: &[Entry],
-    from: NaiveDate,
-    to: NaiveDate,
+    from: Day,
+    to: Day,
     all_days: &[String],
-    today: NaiveDate,
+    today: Day,
 ) -> Summary {
     let f = |sel: fn(&Entry) -> Option<u8>| avg(entries.iter().filter_map(sel).map(f64::from));
     let averages = Averages {
@@ -160,7 +162,7 @@ pub fn summarize(
         sleep_quality: f(|e| e.data.sleep_quality),
     };
 
-    let mid = from + Duration::days((to - from).num_days() / 2);
+    let mid = from.plus_days(to.days_since(from) / 2);
     let first = avg(entries
         .iter()
         .filter(|e| e.date.as_str() <= mid.to_string().as_str())
@@ -208,8 +210,8 @@ pub fn summarize(
                 .iter()
                 .filter(|e| {
                     e.date
-                        .parse::<NaiveDate>()
-                        .map(|d| chrono::Datelike::weekday(&d).num_days_from_monday() == i)
+                        .parse::<Day>()
+                        .map(|d| u32::from(d.weekday_from_monday()) == i)
                         .unwrap_or(false)
                 })
                 .map(|e| e.data.mood as f64)
@@ -252,7 +254,7 @@ pub fn summarize(
     Summary {
         from: from.to_string(),
         to: to.to_string(),
-        days_in_range: (to - from).num_days() + 1,
+        days_in_range: to.days_since(from) + 1,
         entries_logged: entries.len(),
         averages,
         mood_trend,
@@ -274,7 +276,7 @@ pub fn summarize(
 mod tests {
     use super::*;
 
-    fn d(s: &str) -> NaiveDate {
+    fn d(s: &str) -> Day {
         s.parse().unwrap()
     }
 

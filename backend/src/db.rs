@@ -1323,7 +1323,7 @@ pub enum Removal {
 }
 
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

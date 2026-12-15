@@ -1,0 +1,14 @@
+# cargo audit: advisories checked and judged not to affect Tidemark, each with
+# its reason. Take an entry out once `cargo audit` no longer reports it.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0543: chrono is unmaintained, and has no fixed release.
+    # Tidemark doesn't use chrono (days are `time`, see src/day.rs) and doesn't
+    # build it: `cargo tree -i chrono --target all -e all` is empty. It is only
+    # in Cargo.lock because Cargo.lock lists every optional dependency, and
+    # serde_with (through webauthn-rs, up to 0.6.3) has an optional `chrono`
+    # feature that nothing here turns on. Remove this entry once webauthn-rs
+    # no longer depends on serde_with, or serde_with drops chrono.
+    "RUSTSEC-2026-0543",
+]

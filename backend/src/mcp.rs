@@ -11,12 +11,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::{Duration, Local};
 use serde_json::{Map, Value, json};
 
 use crate::{
     AppState, activity,
     auth::{AuthUser, Via, check_origin_headers},
+    day::Day,
     entries::{self, EntryData, Sentiment},
     error::AppError,
     keys::{Field, Permissions},
@@ -333,26 +333,26 @@ async fn run_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, AppError> {
-    let today = Local::now().date_naive();
+    let today = Day::today();
     let uid = &auth.user_id;
     let perms = auth.permissions();
     match name {
         "get_context" => {
             let user = state.db.get_user(uid).await?;
-            let recent = entries::load_range(state, auth, today - Duration::days(6), today).await?;
+            let recent = entries::load_range(state, auth, today.minus_days(6), today).await?;
             let summary = entries::summarize(
                 state,
                 auth,
-                perms.since(today).map_or(today - Duration::days(29), |s| {
-                    s.max(today - Duration::days(29))
-                }),
+                perms
+                    .since(today)
+                    .map_or(today.minus_days(29), |s| s.max(today.minus_days(29))),
                 today,
                 today,
             )
             .await?;
             Ok(json!({
                 "today": today.to_string(),
-                "weekday": today.format("%A").to_string(),
+                "weekday": today.weekday_name(),
                 "user_name": user.map(|u| u.display_name),
                 "logged_today": recent.iter().any(|e| e.date == today.to_string()),
                 "last_7_days": recent,
@@ -397,7 +397,7 @@ async fn run_tool(
                             return Err(AppError::BadRequest(format!("unknown period {other}")));
                         }
                     };
-                    (today - Duration::days(days - 1), today)
+                    (today.minus_days(days - 1), today)
                 }
                 None => entries::resolve_range(str_arg(args, "from"), str_arg(args, "to"), today)?,
             };

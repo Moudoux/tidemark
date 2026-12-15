@@ -6,7 +6,8 @@
 #
 #   docker buildx build --platform linux/amd64,linux/arm64 -t tidemark .
 
-ARG RUST_VERSION=1.99
+# Rust as in rust-toolchain.toml (which the image doesn't read).
+ARG RUST_VERSION=1.100.1
 ARG NODE_VERSION=24
 ARG XX_VERSION=1.10.0
 
@@ -25,6 +26,8 @@ FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
 
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-alpine AS build
 COPY --from=xx / /
+# clang (through xx) also compiles the C in SQLite and AWS-LC (aws-lc-rs, the
+# TLS and JWT crypto) for the target.
 RUN apk add --no-cache clang lld file
 ARG TARGETPLATFORM
 RUN xx-apk add --no-cache musl-dev gcc
@@ -35,15 +38,19 @@ WORKDIR /src
 COPY backend/Cargo.toml backend/Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs \
  && xx-cargo build --release --locked \
- && rm -rf src target/*/release/.fingerprint/tidemark-* target/*/release/deps/tidemark-*
+ && rm -rf src
 COPY backend/src ./src
-RUN xx-cargo build --release --locked \
+# COPY keeps the files' own times, which can be older than the placeholder's
+# build: touch main.rs so cargo builds the real binary, whatever cargo's
+# build directory layout.
+RUN touch src/main.rs \
+ && xx-cargo build --release --locked \
  && xx-verify --static target/$(xx-cargo --print-target-triple)/release/tidemark \
  && cp target/$(xx-cargo --print-target-triple)/release/tidemark /tidemark \
  && mkdir -p /data
 
 # ---------- runtime ----------
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian13:nonroot
 LABEL org.opencontainers.image.title="Tidemark" \
       org.opencontainers.image.description="A private, passkey-protected, encrypted mood diary with MCP support"
 COPY --from=build /tidemark /app/tidemark

@@ -10,7 +10,6 @@ use axum::{
     Json,
     extract::{Path, State},
 };
-use chrono::{Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -19,6 +18,7 @@ use crate::{
     AppState,
     auth::{API_KEY_PREFIX, AuthUser, clean_name},
     crypto::{self, sha256_hex},
+    day::Day,
     db::{self, ApiKeyRow},
     entries::EntryData,
     error::{AppError, AppResult},
@@ -179,13 +179,13 @@ impl Permissions {
 
     /// The earliest day it may see, if limited. A window of 0 days starts
     /// tomorrow, so it sees nothing.
-    pub fn since(&self, today: NaiveDate) -> Option<NaiveDate> {
+    pub fn since(&self, today: Day) -> Option<Day> {
         self.history_days
-            .map(|n| today - Duration::days(i64::from(n)) + Duration::days(1))
+            .map(|n| today.minus_days(i64::from(n)).plus_days(1))
     }
 
     /// Whether this key may see `day` at all.
-    pub fn sees_day(&self, day: NaiveDate, today: NaiveDate) -> bool {
+    pub fn sees_day(&self, day: Day, today: Day) -> bool {
         self.since(today).is_none_or(|s| day >= s)
     }
 
@@ -433,7 +433,7 @@ pub async fn delete(
 mod tests {
     use super::*;
 
-    fn day(s: &str) -> NaiveDate {
+    fn day(s: &str) -> Day {
         s.parse().unwrap()
     }
 
