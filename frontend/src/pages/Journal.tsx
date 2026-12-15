@@ -4,10 +4,10 @@ import { useNavigate } from 'react-router-dom'
 import { Spinner } from '../components/Controls'
 import { api, type Entry } from '../lib/api'
 import { addMonths, eachDay, endOfMonth, fmt, fromISO, startOfMonth, today } from '../lib/dates'
-import { moodInfo } from '../lib/moods'
+import { dayMood } from '../lib/moods'
 import { EntryRow } from './Home'
 
-export function MonthPixels({ month, entries, onPick }: { month: string; entries: Map<string, Entry>; onPick: (d: string, e?: Entry) => void }) {
+export function MonthPixels({ month, entries, onPick }: { month: string; entries: Map<string, Entry>; onPick: (d: string) => void }) {
   const t = today()
   const days = eachDay(startOfMonth(month), endOfMonth(month))
   const lead = (fromISO(days[0]).getDay() + 6) % 7
@@ -28,10 +28,10 @@ export function MonthPixels({ month, entries, onPick }: { month: string; entries
           <button
             key={d}
             className={`pixel ${e ? 'filled' : ''} ${future ? 'future' : ''} ${d === t ? 'today' : ''}`}
-            style={e ? { background: moodInfo(e.mood).hex } : undefined}
+            style={e ? { background: dayMood(e.mood).hex } : undefined}
             disabled={future}
-            title={`${fmt(d, { weekday: 'long', month: 'long', day: 'numeric' })}${e ? ` — ${moodInfo(e.mood).label}` : ''}`}
-            onClick={() => onPick(d, e)}
+            title={`${fmt(d, { weekday: 'long', month: 'long', day: 'numeric' })}${e ? ` — ${dayMood(e.mood).label}` : ''}`}
+            onClick={() => onPick(d)}
           >
             {fromISO(d).getDate()}
           </button>
@@ -58,7 +58,7 @@ export default function Journal() {
     const list = [...(entries ?? [])].reverse()
     if (!q) return list
     return list.filter((e) =>
-      [e.journal, e.highlight, e.gratitude, ...e.emotions, ...e.activities].some((s) => s?.toLowerCase().includes(q)),
+      [e.journal, e.highlight, e.gratitude, ...e.emotions, ...e.activities, ...e.events.flatMap((v) => [v.text, ...v.emotions, ...v.activities])].some((s) => s?.toLowerCase().includes(q)),
     )
   }, [entries, query])
 
@@ -86,9 +86,9 @@ export default function Journal() {
 
       <div className="grid" style={{ gridTemplateColumns: 'minmax(0, 360px) minmax(0, 1fr)', alignItems: 'start' }} data-journal-grid>
         <div className="card">
-          <MonthPixels month={month} entries={map} onPick={(d, e) => navigate(e ? `/day/${d}` : `/checkin?date=${d}`)} />
+          <MonthPixels month={month} entries={map} onPick={(d) => navigate(`/day/${d}`)} />
           <p className="subtle" style={{ marginTop: 14 }}>
-            {entries ? `${entries.length} check-in${entries.length === 1 ? '' : 's'} this month` : ''}
+            {entries ? `${entries.length} day${entries.length === 1 ? '' : 's'} with something noted` : ''}
           </p>
         </div>
         <div className="card">

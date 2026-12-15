@@ -67,3 +67,15 @@ export const greeting = () => {
   if (h < 18) return 'Good afternoon'
   return 'Good evening'
 }
+
+/** The local time now, as HH:MM. */
+export const nowTime = () => {
+  const d = new Date()
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** An HH:MM time the way the browser's locale writes it. */
+export const fmtTime = (hm: string) => {
+  const [h, m] = hm.split(':').map(Number)
+  return new Date(2000, 0, 1, h, m).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+}

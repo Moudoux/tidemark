@@ -17,17 +17,21 @@ use crate::{
     AppState, activity,
     auth::{AuthUser, Via, check_origin_headers},
     day::Day,
-    entries::{self, EntryData, Sentiment},
+    entries::{self, Event, Kind},
     error::AppError,
     keys::{Field, Permissions},
 };
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Tidemark is the user's private mood diary. Each day may have an entry with an \
-overall mood (1 = rough … 5 = great), optional 1–10 scales for happiness, stress, energy, anxiety and sleep \
-quality, sleep hours, emotion and activity tags, a notable event ('highlight'), something they were grateful \
-for, and free-form journal text. Start with `get_context` to learn today's date and recent state. \
+const INSTRUCTIONS: &str = "Tidemark is the user's private mood diary. A day holds any number of `events`, \
+each with a `kind`: `event` (something that happened), `journal` (free writing about an ordinary day) or `feeling` \
+(an emotion without an event). Each has text, and optionally a local time, emotions, activities and whether it was \
+good, bad or mixed. A day may also have an overall mood (1 = rough … 5 = great), sleep hours, its own emotion and \
+activity tags and something they were grateful for. Everything is optional: a missing mood or field means it wasn't \
+recorded, not that it was bad or neutral. Older days may instead have 1–10 scales (happiness, stress, energy, \
+anxiety, sleep quality), one 'highlight' and a `journal` text; the user no longer fills in the scales. Start with \
+`get_context` to learn today's date and recent state. \
 When analysing, be warm, encouraging and specific: point out patterns (e.g. which activities line up with \
 better days), celebrate progress and streaks, and suggest small, kind, practical steps. You are not a \
 therapist; if entries suggest the user may be in crisis or at risk of harm, gently encourage reaching out to \
@@ -133,24 +137,20 @@ fn date_prop(desc: &str) -> Value {
     json!({ "type": "string", "format": "date", "description": desc })
 }
 
-fn scale(desc: &str) -> Value {
-    json!({ "type": "integer", "minimum": 1, "maximum": 10, "description": desc })
-}
-
 fn tools(perms: &Permissions) -> Vec<Value> {
     let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
     let mut t = vec![
         json!({
             "name": "get_context",
             "title": "Today & recent days",
-            "description": "Today's date, the user's name, the last 7 days of entries and a 30-day summary. Call this first.",
+            "description": "Today's date, the user's name, the last 7 days with their events, and a 30-day summary. Call this first.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only,
         }),
         json!({
             "name": "list_entries",
             "title": "List diary entries",
-            "description": "All entries between two dates (inclusive). Defaults to the last 30 days.",
+            "description": "Every day with something recorded between two dates (inclusive), with its events and day fields. Defaults to the last 30 days.",
             "inputSchema": { "type": "object", "properties": {
                 "from": date_prop("Start date YYYY-MM-DD"),
                 "to": date_prop("End date YYYY-MM-DD (default today)"),
@@ -160,14 +160,14 @@ fn tools(perms: &Permissions) -> Vec<Value> {
         json!({
             "name": "get_entry",
             "title": "Get one day",
-            "description": "The entry for a single date, if any.",
+            "description": "Everything recorded on a single date, if anything: its events and day fields.",
             "inputSchema": { "type": "object", "properties": { "date": date_prop("YYYY-MM-DD") }, "required": ["date"] },
             "annotations": read_only,
         }),
         json!({
             "name": "mood_summary",
             "title": "Mood summary",
-            "description": "Aggregated insights for a period: averages, trend, mood distribution, emotions and activities with their effect on mood, weekday pattern, streaks, highlights and gratitude notes. Use `period` or explicit dates.",
+            "description": "Aggregated insights for a period: the 30 newest events, how many were good, mixed or bad, emotions and activities (counted once a day) with their effect on mood, mood average, trend and distribution, weekday pattern, streaks, old highlights and gratitude notes. Mood numbers only cover the `days_with_mood`. Use `period` or explicit dates.",
             "inputSchema": { "type": "object", "properties": {
                 "period": { "type": "string", "enum": ["week", "month", "quarter", "year"], "description": "Rolling window ending today" },
                 "from": date_prop("Start date YYYY-MM-DD"),
@@ -176,55 +176,80 @@ fn tools(perms: &Permissions) -> Vec<Value> {
             "annotations": read_only,
         }),
     ];
-    if perms.write {
+    if !perms.write {
+        return t;
+    }
+    let kinds: Vec<&str> = Kind::ALL
+        .into_iter()
+        .filter(|k| !perms.hides_kind(*k))
+        .map(Kind::as_str)
+        .collect();
+    if !kinds.is_empty() {
         let mut props = json!({
+            "kind": { "type": "string", "enum": kinds, "default": "event", "description": "event: something that happened; journal: free writing about the day; feeling: an emotion without an event" },
+            "text": { "type": "string", "description": "What happened, in the user's words. Required, except for a feeling with emotions" },
             "date": date_prop("YYYY-MM-DD (default today)"),
-            "mood": { "type": "integer", "minimum": 1, "maximum": 5, "description": "1 rough, 2 low, 3 okay, 4 good, 5 great" },
-            "happiness": scale("1–10"), "stress": scale("1–10"), "energy": scale("1–10"),
-            "anxiety": scale("1–10"), "sleep_quality": scale("1–10"),
-            "sleep_hours": { "type": "number", "minimum": 0, "maximum": 24 },
-            "emotions": { "type": "array", "items": { "type": "string" } },
-            "activities": { "type": "array", "items": { "type": "string" } },
-            "highlight": { "type": "string", "description": "Something particular that happened" },
-            "highlight_sentiment": { "type": "string", "enum": ["positive", "neutral", "negative"] },
-            "gratitude": { "type": "string" },
-            "journal": { "type": "string" },
+            "time": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "description": "Local time HH:MM. Left out, it's now for today and unknown for other days" },
         });
-        // A key can't set what it can't see.
-        if let Some(o) = props.as_object_mut() {
-            for f in &perms.hidden {
-                for p in f.properties() {
-                    o.remove(*p);
-                }
+        for (f, name, schema) in [
+            (
+                Field::Highlight,
+                "sentiment",
+                json!({ "type": "string", "enum": ["good", "bad", "mixed"], "description": "Only if the user said or clearly implied it" }),
+            ),
+            (Field::Emotions, "emotions", tags_prop()),
+            (Field::Activities, "activities", tags_prop()),
+        ] {
+            if !perms.hides(f) {
+                props[name] = schema;
             }
         }
-        let hidden_note = if perms.hidden.is_empty() {
-            ""
-        } else {
-            " Fields this key can't see are kept as they are."
-        };
         t.push(json!({
-            "name": "log_entry",
-            "title": "Log or update a day",
-            "description": format!("Create or replace the entry for a date. Only do this when the user explicitly asks you to record something. Fields you omit are cleared, so fetch the existing entry first and merge if updating.{hidden_note}"),
-            "inputSchema": { "type": "object", "required": ["mood"], "properties": props },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+            "name": "add_event",
+            "title": "Add an event, note or feeling",
+            "description": "Add one event, journal note or feeling to a day, keeping everything else. Only do this when the user explicitly asks you to record something. Call it once for each separate thing.",
+            "inputSchema": { "type": "object", "properties": props },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
         }));
     }
-    if perms.write && !perms.hides(Field::Journal) {
+    let mut props = json!({
+        "date": date_prop("YYYY-MM-DD (default today)"),
+        "mood": { "type": ["integer", "null"], "minimum": 1, "maximum": 5, "description": "The day overall: 1 rough, 2 low, 3 okay, 4 good, 5 great" },
+        "sleep_hours": { "type": ["number", "null"], "minimum": 0, "maximum": 24 },
+        "emotions": tags_prop(),
+        "activities": tags_prop(),
+        "gratitude": { "type": ["string", "null"] },
+    });
+    // A key can't set what it can't see.
+    if let Some(o) = props.as_object_mut() {
+        for p in perms.hidden.iter().flat_map(|f| f.properties()) {
+            o.remove(*p);
+        }
+    }
+    t.push(json!({
+        "name": "log_entry",
+        "title": "Set a day's mood or details",
+        "description": "Set fields about a day as a whole, creating it if needed. Only do this when the user explicitly asks you to record something. Fields you omit stay as they are, null clears one, and lists are replaced. For something that happened, use `add_event`.",
+        "inputSchema": { "type": "object", "properties": props },
+        "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+    }));
+    if !perms.hides(Field::Journal) {
         t.push(json!({
             "name": "add_journal_note",
             "title": "Add a journal note",
-            "description": "Append a note to a day's journal (keeps everything else). The day must already have an entry unless `mood` is given.",
+            "description": "Add a journal note to a day, keeping everything else. Only do this when the user explicitly asks you to record something.",
             "inputSchema": { "type": "object", "required": ["text"], "properties": {
                 "date": date_prop("YYYY-MM-DD (default today)"),
                 "text": { "type": "string" },
-                "mood": { "type": "integer", "minimum": 1, "maximum": 5, "description": "Required only if the day has no entry yet" },
             }},
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
         }));
     }
     t
+}
+
+fn tags_prop() -> Value {
+    json!({ "type": "array", "items": { "type": "string" } })
 }
 
 fn ok(value: Value) -> Value {
@@ -318,6 +343,10 @@ fn call_detail(name: &str, args: &Value, result: &Result<Value, AppError>) -> Va
             d.insert("date".into(), v["saved"]["date"].clone());
             d.insert("fields".into(), json!(activity::fields_given(args)));
         }
+        "add_event" => {
+            d.insert("date".into(), v["saved"]["date"].clone());
+            d.insert("fields".into(), json!(activity::fields_given(args)));
+        }
         "add_journal_note" => {
             d.insert("date".into(), v["saved"]["date"].clone());
             d.insert("fields".into(), json!(["journal"]));
@@ -333,7 +362,7 @@ async fn run_tool(
     name: &str,
     args: &Value,
 ) -> Result<Value, AppError> {
-    let today = Day::today();
+    let (today, time) = Day::now();
     let uid = &auth.user_id;
     let perms = auth.permissions();
     match name {
@@ -405,59 +434,60 @@ async fn run_tool(
                 entries::summarize(state, auth, from, to, today).await?
             ))
         }
+        "add_event" => {
+            auth.require_write()?;
+            let date = date_or(args, today)?;
+            let mut ev: Event = serde_json::from_value(without_date(args).into())
+                .map_err(|e| AppError::BadRequest(format!("invalid event: {e}")))?;
+            if ev.time.is_none() && date == today {
+                ev.time = Some(time);
+            }
+            add_event(state, auth, date, ev).await
+        }
         "log_entry" => {
             auth.require_write()?;
-            let date = match str_arg(args, "date") {
-                Some(d) => entries::parse_day(d)?,
-                None => today,
-            };
-            let mut obj = args.clone();
-            if let Some(o) = obj.as_object_mut() {
-                o.remove("date");
-            }
-            let data: EntryData = serde_json::from_value(obj)
-                .map_err(|e| AppError::BadRequest(format!("invalid entry: {e}")))?;
-            let saved = entries::save(state, auth, date, data).await?;
-            Ok(json!({ "saved": saved }))
+            let date = date_or(args, today)?;
+            let saved = entries::update(state, auth, date, without_date(args)).await?;
+            Ok(match saved {
+                Some(e) => json!({ "saved": e }),
+                None => {
+                    json!({ "saved": { "date": date.to_string() }, "note": "Nothing is recorded for this day now." })
+                }
+            })
         }
         "add_journal_note" => {
             auth.require_write()?;
-            if perms.hides(Field::Journal) {
-                return Err(AppError::Forbidden(
-                    "This API key may not change the journal.".into(),
-                ));
-            }
-            let date = match str_arg(args, "date") {
-                Some(d) => entries::parse_day(d)?,
-                None => today,
+            let date = date_or(args, today)?;
+            let ev = Event {
+                kind: Kind::Journal,
+                text: str_arg(args, "text").map(str::to_string),
+                time: (date == today).then_some(time),
+                ..Default::default()
             };
-            let text = str_arg(args, "text")
-                .ok_or_else(|| AppError::BadRequest("text is required".into()))?;
-            let mut data = match entries::load_one(state, auth, date).await? {
-                Some(e) => e.data,
-                None => {
-                    let mood = args.get("mood").and_then(Value::as_u64).ok_or_else(|| {
-                        AppError::BadRequest(
-                            "No entry for that day yet — include `mood` (1–5) to create one."
-                                .into(),
-                        )
-                    })?;
-                    EntryData {
-                        mood: mood as u8,
-                        highlight_sentiment: None::<Sentiment>,
-                        ..Default::default()
-                    }
-                }
-            };
-            data.journal = Some(match data.journal.take() {
-                Some(existing) => format!("{existing}\n\n{text}"),
-                None => text.to_string(),
-            });
-            let saved = entries::save(state, auth, date, data).await?;
-            Ok(json!({ "saved": saved }))
+            add_event(state, auth, date, ev).await
         }
         other => Err(AppError::BadRequest(format!("Unknown tool: {other}"))),
     }
+}
+
+fn date_or(args: &Value, today: Day) -> Result<Day, AppError> {
+    str_arg(args, "date").map_or(Ok(today), entries::parse_day)
+}
+
+fn without_date(args: &Value) -> Map<String, Value> {
+    let mut o = args.as_object().cloned().unwrap_or_default();
+    o.remove("date");
+    o
+}
+
+async fn add_event(
+    state: &AppState,
+    auth: &AuthUser,
+    date: Day,
+    ev: Event,
+) -> Result<Value, AppError> {
+    let (entry, ev) = entries::add_event(state, auth, date, ev).await?;
+    Ok(json!({ "saved": { "date": entry.date, "event": ev } }))
 }
 
 fn prompts() -> Value {
@@ -480,21 +510,21 @@ fn get_prompt(params: &Value) -> Result<Value, (i64, String)> {
         "weekly_reflection" => (
             "Reflect on my week",
             "Please call `mood_summary` with period \"week\" and `list_entries` for the last 7 days. Then write me a \
-             short, warm reflection: how my week went overall, any patterns you notice between my activities, sleep, \
-             stress and mood, one thing I should be proud of, and one small, concrete thing I could try next week. \
+             short, warm reflection: how my week went overall, what happened, any patterns you notice between my \
+             activities, feelings, sleep and mood, one thing I should be proud of, and one small, concrete thing I could try next week. \
              Keep it kind and under 250 words.",
         ),
         "monthly_review" => (
             "Review my month",
             "Please call `mood_summary` with period \"month\". Give me a friendly monthly review: the overall trend, \
              which activities and emotions lined up with my better and harder days, my weekday pattern, streaks, \
-             and a few highlights or gratitude notes worth remembering. End with encouragement and two gentle \
+             and a few good events, highlights or gratitude notes worth remembering. End with encouragement and two gentle \
              suggestions.",
         ),
         "cheer_me_up" => (
             "Cheer me up",
             "I'm having a tough moment. Please call `get_context`, then look back through my recent entries and \
-             summaries for good days, things I was grateful for, and activities that tend to lift me. Remind me of \
+             summaries for good events and days, things I was grateful for, and activities that tend to lift me. Remind me of \
              them warmly and specifically, and suggest one easy thing I could do right now that has helped me before.",
         ),
         _ => return Err((-32602, format!("Unknown prompt: {name}"))),

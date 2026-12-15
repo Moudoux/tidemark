@@ -12,6 +12,8 @@ const NAV = [
 export function Layout() {
   const navigate = useNavigate()
   const { theme, toggle } = useTheme()
+  // Home puts the cursor in its box each time this changes.
+  const add = () => navigate('/', { state: { focus: Date.now() } })
   return (
     <div className="app">
       <aside className="sidebar">
@@ -26,8 +28,8 @@ export function Layout() {
           </NavLink>
         ))}
         <div style={{ height: 12 }} />
-        <button className="btn btn-primary" onClick={() => navigate('/checkin')}>
-          <Plus size={16} /> New check-in
+        <button className="btn btn-primary" onClick={add}>
+          <Plus size={16} /> Add something
         </button>
         <div className="spacer" />
         <button className="nav-link btn-ghost" style={{ border: 0, background: 'none', cursor: 'pointer' }} onClick={toggle}>
@@ -47,7 +49,7 @@ export function Layout() {
             {label}
           </NavLink>
         ))}
-        <button className="tab-add" style={{ border: 0 }} onClick={() => navigate('/checkin')} aria-label="New check-in">
+        <button className="tab-add" style={{ border: 0 }} onClick={add} aria-label="Add something">
           <Plus size={22} />
         </button>
         {NAV.slice(2).map(({ to, label, icon: Icon }) => (

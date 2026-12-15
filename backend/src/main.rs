@@ -10,6 +10,8 @@ mod day;
 mod db;
 mod entries;
 mod error;
+#[cfg(test)]
+mod events_tests;
 mod keys;
 #[cfg(test)]
 mod keys_tests;
@@ -136,7 +138,15 @@ fn router(state: AppState) -> Router {
         .route("/entries", get(entries::list))
         .route(
             "/entries/{day}",
-            get(entries::get).put(entries::put).delete(entries::delete),
+            get(entries::get)
+                .put(entries::put)
+                .patch(entries::patch)
+                .delete(entries::delete),
+        )
+        .route("/entries/{day}/events", post(entries::post_event))
+        .route(
+            "/entries/{day}/events/{id}",
+            put(entries::put_event).delete(entries::delete_event),
         )
         .route("/days", get(entries::days))
         .route("/summary", get(entries::summary))

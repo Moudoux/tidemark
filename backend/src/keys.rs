@@ -20,7 +20,7 @@ use crate::{
     crypto::{self, sha256_hex},
     day::Day,
     db::{self, ApiKeyRow},
-    entries::EntryData,
+    entries::{EntryData, Event, Kind},
     error::{AppError, AppResult},
     vault,
 };
@@ -36,6 +36,10 @@ pub const EXPIRED_KEPT_SECS: i64 = 30 * 86_400;
 
 /// A part of an entry a key can be denied. The overall mood is always visible:
 /// without it there's nothing left to analyse.
+///
+/// Stored by name with each key, and a name this version doesn't know means no
+/// access: a new variant would lock keys out of an older version after a
+/// rollback. So events are covered by the fields that were there before them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
@@ -43,11 +47,14 @@ pub enum Field {
     Scales,
     /// Sleep hours and sleep quality.
     Sleep,
+    /// The day's and every event's, and feelings as a whole.
     Emotions,
+    /// The day's and every event's.
     Activities,
-    /// The notable event and how it felt.
+    /// Events, how anything noted felt, and the old highlight.
     Highlight,
     Gratitude,
+    /// The day's journal, journal notes, and what's written with a feeling.
     Journal,
 }
 
@@ -74,6 +81,49 @@ impl Field {
         }
     }
 
+    /// What it covers, for messages.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Field::Highlight => "events",
+            f => f.as_str(),
+        }
+    }
+
+    /// The field that decides whether a kind of event can be seen at all.
+    fn of_kind(kind: Kind) -> Field {
+        match kind {
+            Kind::Event => Field::Highlight,
+            Kind::Journal => Field::Journal,
+            Kind::Feeling => Field::Emotions,
+        }
+    }
+
+    /// Whether `ev` has anything in this field.
+    pub fn in_event(self, ev: &Event) -> bool {
+        self == Field::of_kind(ev.kind)
+            || match self {
+                Field::Emotions => !ev.emotions.is_empty(),
+                Field::Activities => !ev.activities.is_empty(),
+                Field::Highlight => ev.sentiment.is_some(),
+                Field::Journal => ev.kind == Kind::Feeling && ev.text.is_some(),
+                Field::Scales | Field::Sleep | Field::Gratitude => false,
+            }
+    }
+
+    /// Remove this field from `events`.
+    fn clear_events(self, events: &mut Vec<Event>) {
+        events.retain(|e| Field::of_kind(e.kind) != self);
+        for e in events {
+            match self {
+                Field::Emotions => e.emotions.clear(),
+                Field::Activities => e.activities.clear(),
+                Field::Highlight => e.sentiment = None,
+                Field::Journal if e.kind == Kind::Feeling => e.text = None,
+                Field::Journal | Field::Scales | Field::Sleep | Field::Gratitude => {}
+            }
+        }
+    }
+
     /// The entry properties (as in [`EntryData`]'s JSON) this field covers.
     pub fn properties(self) -> &'static [&'static str] {
         match self {
@@ -87,7 +137,7 @@ impl Field {
         }
     }
 
-    /// Whether `data` has anything in this field.
+    /// Whether `data` has anything in this field, events aside.
     pub fn is_set(self, d: &EntryData) -> bool {
         match self {
             Field::Scales => {
@@ -105,8 +155,8 @@ impl Field {
         }
     }
 
-    /// Copy this field from `from` into `to`.
-    pub fn copy(self, from: &EntryData, to: &mut EntryData) {
+    /// Copy this field from `from` into `to`, events aside.
+    pub fn copy_day(self, from: &EntryData, to: &mut EntryData) {
         match self {
             Field::Scales => {
                 to.happiness = from.happiness;
@@ -129,9 +179,10 @@ impl Field {
         }
     }
 
-    /// Clear this field in `d`.
+    /// Clear this field in `d`, events included.
     pub fn clear(self, d: &mut EntryData) {
-        self.copy(&EntryData::default(), d);
+        self.copy_day(&EntryData::default(), d);
+        self.clear_events(&mut d.events);
     }
 }
 
@@ -175,6 +226,11 @@ impl Permissions {
 
     pub fn hides(&self, f: Field) -> bool {
         self.hidden.contains(&f)
+    }
+
+    /// Whether it can't see events of this kind at all.
+    pub fn hides_kind(&self, kind: Kind) -> bool {
+        self.hides(Field::of_kind(kind))
     }
 
     /// The earliest day it may see, if limited. A window of 0 days starts
@@ -235,7 +291,7 @@ impl Permissions {
             ));
         }
         if !self.hidden.is_empty() {
-            let names: Vec<&str> = self.hidden.iter().map(|f| f.as_str()).collect();
+            let names: Vec<&str> = self.hidden.iter().map(|f| f.describe()).collect();
             parts.push(format!(
                 "it can't see or change these fields, which always look empty: {}",
                 names.join(", ")
@@ -522,14 +578,15 @@ mod tests {
     }
 
     #[test]
-    fn every_entry_property_but_mood_belongs_to_one_field() {
+    fn every_entry_property_but_mood_and_events_belongs_to_one_field() {
         let all = serde_json::to_value(EntryData::default()).unwrap();
         let mut props: Vec<&str> = Field::ALL
             .iter()
             .flat_map(|f| f.properties())
             .copied()
             .collect();
-        props.push("mood");
+        // Events are covered part by part: `Field::clear_events`.
+        props.extend(["mood", "events"]);
         props.sort_unstable();
         let mut keys: Vec<&str> = all
             .as_object()

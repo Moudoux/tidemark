@@ -393,7 +393,11 @@ async fn writes_keep_what_the_key_cannot_see() {
     let (err, _) = tool(&h, &k, "add_journal_note", json!({ "text": "x" })).await;
     assert!(err);
 
-    // Replacing the visible fields keeps the hidden ones.
+    // Not even with a null, which clears a field.
+    let (err, _) = tool(&h, &k, "log_entry", json!({ "journal": null })).await;
+    assert!(err);
+
+    // Changing some fields keeps the others, hidden or not.
     let (err, v) = tool(
         &h,
         &k,
@@ -408,10 +412,15 @@ async fn writes_keep_what_the_key_cannot_see() {
     assert_eq!(e["emotions"], json!(["tired"]));
     assert_eq!(e["journal"], "private words");
     assert_eq!(e["gratitude"], "sunshine");
-    assert!(
-        e["activities"].as_array().unwrap().is_empty(),
-        "visible fields are replaced"
-    );
+    assert_eq!(e["activities"], json!(["walk"]));
+    assert_eq!(e["happiness"], 7);
+
+    // A PUT replaces the visible fields, and still keeps the hidden ones.
+    let r = send_json(&h, "PUT", &path, bearer(&k), json!({ "mood": 3 })).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let e = get_with(&h, cookie(&s), &path).await.body;
+    assert_eq!(e["activities"], json!([]));
+    assert_eq!(e["journal"], "private words");
 
     // It can't delete what it can't fully see.
     assert_eq!(delete(&h, bearer(&k), &path).await, StatusCode::FORBIDDEN);
@@ -423,7 +432,7 @@ async fn writes_keep_what_the_key_cannot_see() {
     assert!(
         !names
             .iter()
-            .any(|n| n == "log_entry" || n == "add_journal_note")
+            .any(|n| ["log_entry", "add_journal_note", "add_event"].contains(&n.as_str()))
     );
     let r = send_json(&h, "PUT", &path, bearer(&ro), json!({ "mood": 1 })).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);

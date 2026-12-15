@@ -1,34 +1,38 @@
-import { ArrowRight, PenLine } from 'lucide-react'
-import { useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { ArrowRight } from 'lucide-react'
+import { useEffect, useReducer, useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { Spinner } from '../components/Controls'
+import { DayPanel } from '../components/DayPanel'
 import { MoodFace } from '../components/MoodFace'
 import { ActivityIcon } from '../components/ActivityIcon'
 import { api, type Entry, type Summary } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { addDays, eachDay, fmt, fmtLong, greeting, relativeDay, startOfWeek, today } from '../lib/dates'
 import { affirmationOfTheDay } from '../lib/messages'
-import { MOODS, cap, moodInfo } from '../lib/moods'
+import { cap, dayMood } from '../lib/moods'
 
 export function EntryRow({ e }: { e: Entry }) {
-  const snippet = e.highlight || e.journal || e.gratitude
+  const texts = e.events.flatMap((v) => v.text ?? [])
+  const snippet = [e.highlight, ...texts].filter(Boolean).join(' · ') || e.journal || e.gratitude
+  const emotions = [...new Set([...e.emotions, ...e.events.flatMap((v) => v.emotions)])]
+  const activities = [...new Set([...e.activities, ...e.events.flatMap((v) => v.activities)])]
   return (
     <Link to={`/day/${e.date}`} className="entry-row">
       <MoodFace mood={e.mood} size={36} />
       <div className="body">
         <div className="row" style={{ justifyContent: 'space-between' }}>
           <strong>{relativeDay(e.date)}</strong>
-          <span className="subtle">{moodInfo(e.mood).label}</span>
+          {e.mood != null && <span className="subtle">{dayMood(e.mood).label}</span>}
         </div>
         {snippet && <div className="snippet">{snippet}</div>}
-        {(e.activities.length > 0 || e.emotions.length > 0) && (
+        {(activities.length > 0 || emotions.length > 0) && (
           <div className="chips" style={{ marginTop: 8, gap: 6 }}>
-            {e.emotions.slice(0, 3).map((t) => (
+            {emotions.slice(0, 3).map((t) => (
               <span key={t} className="badge">
                 {cap(t)}
               </span>
             ))}
-            {e.activities.slice(0, 3).map((t) => (
+            {activities.slice(0, 3).map((t) => (
               <span key={t} className="badge">
                 <ActivityIcon name={t} size={12} /> {cap(t)}
               </span>
@@ -43,15 +47,27 @@ export function EntryRow({ e }: { e: Entry }) {
 export default function Home() {
   const { user } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const t = today()
+  const [, refresh] = useReducer((n: number) => n + 1, 0)
   const [recent, setRecent] = useState<Entry[] | null>(null)
   const [summary, setSummary] = useState<Summary | null>(null)
 
   useEffect(() => {
     const from = addDays(t, -29)
     api.entries(from, t).then(setRecent).catch(() => setRecent([]))
-    api.summary(from, t, t).then(setSummary).catch(() => null)
   }, [t])
+
+  // After every change too, for the numbers below.
+  useEffect(() => {
+    api.summary(addDays(t, -29), t, t).then(setSummary).catch(() => null)
+  }, [t, recent])
+
+  // Left open overnight, it should come back as today.
+  useEffect(() => {
+    document.addEventListener('visibilitychange', refresh)
+    return () => document.removeEventListener('visibilitychange', refresh)
+  }, [])
 
   if (!recent) {
     return (
@@ -62,7 +78,6 @@ export default function Home() {
   }
 
   const byDate = new Map(recent.map((e) => [e.date, e]))
-  const todays = byDate.get(t)
   const week = eachDay(startOfWeek(t), addDays(startOfWeek(t), 6))
   const name = user?.display_name?.split(' ')[0]
 
@@ -74,33 +89,13 @@ export default function Home() {
           {greeting()}
           {name ? `, ${name}` : ''}
         </h1>
-        {todays ? (
-          <div className="card today-card">
-            <MoodFace mood={todays.mood} size={44} />
-            <div style={{ flex: 1, minWidth: 180 }}>
-              <p style={{ fontWeight: 600 }}>Checked in · feeling {moodInfo(todays.mood).label.toLowerCase()}</p>
-              <p className="subtle">Add a thought or change anything.</p>
-            </div>
-            <button className="btn btn-soft btn-sm" onClick={() => navigate(`/checkin?date=${t}`)}>
-              <PenLine size={15} /> Edit
-            </button>
-          </div>
-        ) : (
-          <>
-            <p className="muted" style={{ marginTop: 6 }}>
-              How are you feeling right now?
-            </p>
-            <div className="hero-faces">
-              {MOODS.map((m) => (
-                <button key={m.value} className="hero-face" onClick={() => navigate(`/checkin?mood=${m.value}`)}>
-                  <MoodFace mood={m.value} size={40} />
-                  {m.label}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
       </section>
+
+      <DayPanel
+        entry={byDate.get(t) ?? null}
+        focusKey={(location.state as { focus?: number } | null)?.focus}
+        onChange={(d, e) => setRecent((r) => [...(r ?? []).filter((x) => x.date !== d), ...(e ? [e] : [])].sort((a, b) => a.date.localeCompare(b.date)))}
+      />
 
       <div className="grid grid-3">
         <div className="card stat">
@@ -121,7 +116,7 @@ export default function Home() {
           ) : (
             <span className="value">—</span>
           )}
-          <span className="subtle">{summary ? `${summary.entries_logged} check-ins this month` : ''}</span>
+          <span className="subtle">{summary ? `${summary.days_with_mood} day${summary.days_with_mood === 1 ? '' : 's'} with a mood` : ''}</span>
         </div>
         <div className="card stat">
           <span className="label">A thought for today</span>
@@ -146,8 +141,8 @@ export default function Home() {
                 className={`week-day ${d === t ? 'today' : ''}`}
                 disabled={future}
                 style={future ? { opacity: 0.4, cursor: 'default' } : undefined}
-                onClick={() => navigate(e ? `/day/${d}` : `/checkin?date=${d}`)}
-                aria-label={`${fmtLong(d)}${e ? `: ${moodInfo(e.mood).label}` : ''}`}
+                onClick={() => navigate(`/day/${d}`)}
+                aria-label={`${fmtLong(d)}${e ? `: ${dayMood(e.mood).label}` : ''}`}
               >
                 <span>{fmt(d, { weekday: 'short' })}</span>
                 <span className="num">{fmt(d, { day: 'numeric' })}</span>
@@ -168,10 +163,7 @@ export default function Home() {
         {recent.length === 0 ? (
           <div className="empty">
             <p style={{ fontWeight: 600, color: 'var(--text)' }}>Your story starts here.</p>
-            <p>Your first check-in takes less than a minute.</p>
-            <button className="btn btn-primary" style={{ marginTop: 16 }} onClick={() => navigate('/checkin')}>
-              Start my first check-in
-            </button>
+            <p>Write one sentence in the box above.</p>
           </div>
         ) : (
           <div className="stack" style={{ gap: 2 }}>

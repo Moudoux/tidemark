@@ -1,9 +1,15 @@
-import { moodInfo } from '../lib/moods'
+import { NO_MOOD, moodInfo } from '../lib/moods'
 
 const INK = '#1f1d1a'
 
-/** A flat, minimal face whose expression follows the mood (1–5). */
-export function MoodFace({ mood, size = 44, muted = false }: { mood: number; size?: number; muted?: boolean }) {
+/** A flat, minimal face whose expression follows the mood (1–5), or a plain dot for a day without one. */
+export function MoodFace({ mood, size = 44, muted = false }: { mood: number | null | undefined; size?: number; muted?: boolean }) {
+  if (mood == null)
+    return (
+      <svg width={size} height={size} viewBox="0 0 64 64" aria-label={NO_MOOD.label} role="img">
+        <circle cx="32" cy="32" r="30" fill={NO_MOOD.hex} />
+      </svg>
+    )
   const m = moodInfo(mood)
   const curve = [-6, -3, 0, 3.5, 7][m.value - 1] // mouth curvature
   const eyeY = m.value === 1 ? 26 : 25

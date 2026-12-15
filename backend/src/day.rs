@@ -31,13 +31,19 @@ impl Day {
     /// Today in the server's time zone (`TZ`, else `/etc/localtime`, else UTC),
     /// as chrono's `Local` counted it.
     pub fn today() -> Self {
+        Self::now().0
+    }
+
+    /// Today as [`Day::today`], and the time there as `HH:MM`.
+    pub fn now() -> (Self, String) {
         let d = jiff::ZonedDateTime::now();
-        Self::from_ymd(
+        let day = Self::from_ymd(
             i64::from(d.year()),
             d.month().unsigned_abs(),
             d.day().unsigned_abs(),
         )
-        .expect("jiff's dates are all in range")
+        .expect("jiff's dates are all in range");
+        (day, format!("{:02}:{:02}", d.hour(), d.minute()))
     }
 
     /// `YYYY-MM-DD`, as chrono's `NaiveDate::parse_from_str(s, "%Y-%m-%d")`

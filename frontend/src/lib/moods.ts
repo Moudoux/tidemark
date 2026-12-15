@@ -6,6 +6,12 @@ export const MOODS = [
   { value: 5, label: 'Great', color: 'var(--mood-5)', hex: '#5ea89a' },
 ] as const
 
+/** For days without an overall mood. */
+export const NO_MOOD = { label: 'No overall mood', hex: 'var(--mood-none)' }
+
+/** A day's colour and label, whether or not it has a mood. */
+export const dayMood = (m: number | null | undefined) => (m == null ? NO_MOOD : moodInfo(m))
+
 export const moodInfo = (m: number) => MOODS[Math.min(5, Math.max(1, Math.round(m))) - 1]
 
 export const EMOTIONS = {

@@ -108,8 +108,9 @@ pub async fn rest(State(state): State<AppState>, req: Request, next: Next) -> Re
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
     let mut detail = Map::new();
-    if route.ends_with("/{day}")
-        && let Some(day) = req.uri().path().rsplit('/').next()
+    // Counted from the end: the URI here lacks the `/api` the route has.
+    if let Some(i) = route.rsplit('/').position(|p| p == "{day}")
+        && let Some(day) = req.uri().path().rsplit('/').nth(i)
     {
         detail.insert("date".into(), json!(day));
     }
@@ -122,7 +123,7 @@ pub async fn rest(State(state): State<AppState>, req: Request, next: Next) -> Re
     }
 
     // A write: the names of the fields it gives.
-    let req = if method == Method::PUT {
+    let req = if [Method::PUT, Method::PATCH, Method::POST].contains(&method) {
         let (parts, body) = req.into_parts();
         let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();

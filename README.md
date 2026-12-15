@@ -1,9 +1,10 @@
 # Tidemark
 
-A private, gentle mood diary. Check in each day through a short wizard that cheers you on, then watch the tides of your mood over weeks, months and years.
+A private, gentle diary of what happens and how it feels. Write a sentence when something happens, then watch the tides over weeks, months and years.
 
-- **Daily check-in wizard**: overall mood, then optional happiness, stress, energy, anxiety, sleep, feelings, activities, "did anything happen?", gratitude and a free-form journal. Each step responds to what you share with an encouraging message.
-- **Insights**: mood over time, how you felt on each scale, a calendar ("year in pixels"), mood mix, which activities and feelings line up with better or harder days, weekday patterns, streaks and moments worth remembering. Views cover a week, a month, 90 days or a year.
+- **"What happened?"**: the app opens on one box. Type a sentence and save; that's a complete entry. A day holds as many events as you like, each with its time and, if you want, good/mixed/bad, feelings and activities. **Just journal** is for an ordinary day, and **I feel…** for an emotion without an event.
+- **Nothing is required**: an overall mood for the day (rough, low, okay, good, great) is one optional tap, and sleep, gratitude and tags for the whole day are tucked under *Day details*. Days from before events keep their 1–10 scales, highlight and journal text, which stay readable and editable.
+- **Insights**: how many events were good, mixed or bad, mood over time, a calendar ("year in pixels"), mood mix, which activities and feelings line up with better or harder days, weekday patterns, streaks and moments worth remembering. Views cover a week, a month, 90 days or a year.
 - **Passkeys or single sign-on**: no passwords. Add one passkey per device, or a hardware security key, and optionally sign in through any OpenID Connect provider (Pocket ID, Authelia, Keycloak, …).
 - **Your own key**: every user's entries are sealed with their own key, which only their passkey (via the WebAuthn PRF extension), a passphrase or a recovery code can unlock. A stolen disk or backup is unreadable, and a copy of the database alone can't even be attacked by guessing passphrases. After a restart, each user unlocks once and it stays unlocked until the next restart.
 - **AI-ready**: an MCP server and REST API with scoped API keys let an assistant like Claude analyse your entries and support you.
@@ -99,7 +100,7 @@ The link is valid for 15 minutes and works once. The command only runs in a term
 In **Settings → AI companions**, create an API key. The key is shown once. Each key has its own limits, which you can change later:
 
 - **Access**: **read only** (the default) or **read & write**, which also lets the assistant log entries when you ask it to.
-- **What it can see**: leave out any of scales, sleep, emotions, activities, highlight, gratitude and journal. Your mood is always included. A left-out field looks empty to the key, and the key can't change it: setting it is refused, and replacing an entry keeps what's stored there. A key that can't see every field can't delete entries.
+- **What it can see**: leave out any of scales, sleep, emotions, activities, events, gratitude and journal. Your mood is always included. Leaving out *events* also hides old highlights and whether things were good or bad; leaving out *emotions* hides "I feel…" notes and the feelings on everything else; leaving out *journal* hides journal notes and text written with a feeling. A left-out field looks empty to the key, and the key can't change it: setting it is refused, and replacing an entry keeps what's stored there. A key that can't see every field can't delete entries or events.
 - **How far back**: everything, or only the last 7, 30, 90 or 365 days, counted from the server's today. Older days look as if nothing was logged, and the key can't change them.
 - **Expiry**: every new key expires, between an hour and a year out, and can't be extended. Expired keys stop working at once and are deleted 30 days later. Keys made before this existed keep their access and don't expire.
 
@@ -128,7 +129,7 @@ claude mcp add --transport http tidemark https://mood.example.com/mcp \
 }
 ```
 
-**Tools**: `get_context`, `list_entries`, `get_entry` and `mood_summary`; read & write keys also get `log_entry` (without the fields the key can't see) and `add_journal_note` (if it can see the journal). The server's instructions and `get_context` tell the assistant what its key can't see, so it doesn't read empty fields as "nothing happened". `/mcp` refuses requests with a foreign `Origin` (MCP's DNS-rebinding rule). The server log gets each tool call's user, key and tool, never arguments or results; the details go only to the key's encrypted activity log.
+**Tools**: `get_context`, `list_entries`, `get_entry` and `mood_summary`; read & write keys also get `add_event` (an event, journal note or feeling), `log_entry` (the mood and other fields of a day as a whole; fields left out stay as they are) and `add_journal_note`, each without what the key can't see. Events can only be added over MCP; change or delete them in the app. The server's instructions and `get_context` tell the assistant what its key can't see, so it doesn't read empty fields as "nothing happened". `/mcp` refuses requests with a foreign `Origin` (MCP's DNS-rebinding rule). The server log gets each tool call's user, key and tool, never arguments or results; the details go only to the key's encrypted activity log.
 **Prompts**: `weekly_reflection`, `monthly_review` and `cheer_me_up`.
 
 The server tells the model to be warm and practical, and to gently point you toward real support if your entries suggest you're struggling.
@@ -138,7 +139,8 @@ The server tells the model to be warm and practical, and to gently point you tow
 The same keys, with the same limits, work as `Authorization: Bearer tdm_…` on:
 
 - `GET /api/entries?from=YYYY-MM-DD&to=YYYY-MM-DD`
-- `GET|PUT|DELETE /api/entries/{date}` (writes need a read & write key; deleting, one that sees every field)
+- `GET|PUT|PATCH|DELETE /api/entries/{date}` (writes need a read & write key; deleting, one that sees every field). `PUT` replaces the day's own fields, `PATCH` changes only those given and `null` clears one. Neither touches the day's events.
+- `POST /api/entries/{date}/events` and `PUT|DELETE /api/entries/{date}/events/{id}`: `{"kind": "event" | "journal" | "feeling", "text", "time": "HH:MM", "emotions", "activities", "sentiment": "good" | "bad" | "mixed"}`, all optional except `text` (a feeling may have just emotions)
 - `GET /api/summary?from=…&to=…`
 - `GET /api/days`
 
@@ -162,6 +164,8 @@ Manage them in **Settings → Encryption & unlocking**. The full design, threat 
 
 The first start of a version that seals the data keys with the server key as well (database migration 6) upgrades existing diaries by itself. After that, the server key file is needed for every unlock, and **older versions can't unlock diaries any more**: they start, but call every passphrase wrong. Copy the database and back up the key file before upgrading.
 
+**Days with several events** need no database migration: they're stored inside each day's encrypted entry, and older days are read as they are. Going back to an older version works for reading, with two catches: it shows days without a mood as "Rough", and **saving a day there deletes its events**. So before upgrading, stop Tidemark and copy all of `data/` (the `-wal` file next to the database can hold recent entries).
+
 ## Security model
 
 - **Login**: WebAuthn discoverable credentials, with user verification required, via [webauthn-rs](https://github.com/kanidm/webauthn-rs). Challenges never leave the server.
@@ -173,11 +177,11 @@ The first start of a version that seals the data keys with the server key as wel
 - **Key activity**: what each key did is logged for 90 days. The key, time, tool and outcome are stored in the clear; the details are sealed with the user's own data key and bound to their row, like entries, so they can't be read without the user's unlock or moved between rows. A call made while the diary is locked keeps no details, and resetting a diary drops them.
 - **Diary encryption**: each user's entries are sealed with XChaCha20-Poly1305 under that user's own random data key. The data key is stored only wrapped by keys derived from a passkey's PRF output (HKDF), a passphrase (Argon2id, 64 MiB) or a recovery code (160 bits), and sealed again with the server key. It is held in memory only while unlocked. Each ciphertext is bound to its row (user and date) as associated data, so blobs can't be swapped between rows. Failed unlocks are rate-limited per user. See [docs/encryption-design.md](docs/encryption-design.md).
 - **Server key**: stored passkeys, linked accounts' emails, the single sign-on flow cookie and the outer layer of every wrapped data key are sealed with the server key from `TIDEMARK_ENCRYPTION_KEY`. At startup Tidemark refuses to run with the wrong key, and warns if other users can read the key file.
-- **What stays in the clear**: user IDs, your display name, the *dates* you checked in, timestamps, passkey names, API-key names/prefixes, which tool or route each key called and when, and the issuer and subject ID of a linked single sign-on account.
+- **What stays in the clear**: user IDs, your display name, the *dates* you wrote something (not how many events, or when in the day), timestamps, passkey names, API-key names/prefixes, which tool or route each key called and when, and the issuer and subject ID of a linked single sign-on account.
 - **TLS** (to the OpenID provider and Postgres): rustls with the aws-lc-rs provider, which offers the post-quantum hybrid key exchange X25519MLKEM768 first. No OpenSSL or ring is built in.
 - **Threat model**: a stolen disk, database or backup can't reveal mood scores, tags or any text, even together with the server key (though with it, weak passphrases can be guessed offline). Someone who controls the *running* server while you're unlocked can, because the server has to decrypt entries to show them to you and to the MCP tools. On a small server, use zram or no swap so keys in memory can't be paged to disk; the process already refuses core dumps.
 
-**Back up** `data/` (or your Postgres database) **and** the server key file (kept somewhere else), and make sure every user has kept their recovery code.
+**Back up** all of `data/`, with Tidemark stopped (or your Postgres database) **and** the server key file (kept somewhere else), and make sure every user has kept their recovery code.
 
 ## Development
 
@@ -203,7 +207,7 @@ backend/    Rust (axum, sqlx Any: SQLite/Postgres, webauthn-rs, XChaCha20-Poly13
   src/oidc/client.rs  discovery, keys, token exchange, ID token checks
   src/day.rs      calendar days, formatted as stored
   src/vault.rs    per-user data keys: unlock with passkey PRF, passphrase or recovery code
-  src/entries.rs  diary CRUD + encryption, applying each key's limits
+  src/entries.rs  days and their events: CRUD + encryption, applying each key's limits
   src/stats.rs    insights & streaks
   src/mcp.rs      MCP server (Streamable HTTP, JSON responses)
 frontend/   React + Vite + TypeScript, recharts

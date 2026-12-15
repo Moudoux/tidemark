@@ -6,7 +6,7 @@ import { Segmented, Spinner } from '../components/Controls'
 import { MoodFace } from '../components/MoodFace'
 import { api, type Entry, type Summary, type TagStat } from '../lib/api'
 import { addDays, addMonths, eachDay, endOfMonth, fmt, fmtShort, fromISO, startOfMonth, startOfWeek, today } from '../lib/dates'
-import { EMOTIONS, MOODS, cap, moodInfo } from '../lib/moods'
+import { EMOTIONS, MOODS, NO_MOOD, cap, dayMood, moodInfo } from '../lib/moods'
 import { ActivityIcon } from '../components/ActivityIcon'
 import { MonthPixels } from './Journal'
 
@@ -123,7 +123,7 @@ function TagBars({ tags, icons }: { tags: TagStat[]; icons?: boolean }) {
   return (
     <div>
       {tags.slice(0, 8).map((t) => (
-        <div className="bar-row" key={t.name} title={`${t.count} day(s), average mood ${t.avg_mood.toFixed(1)}`}>
+        <div className="bar-row" key={t.name} title={`${t.count} day(s), average mood ${t.avg_mood?.toFixed(1) ?? '—'}`}>
           <span className="row" style={{ gap: 8, minWidth: 0, color: 'var(--text)' }}>
             {icons && <ActivityIcon name={t.name} size={15} />}
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cap(t.name)}</span>
@@ -238,10 +238,10 @@ export default function Insights() {
       <div className="stack rise">
         {head}
         <div className="card empty">
-          <h2 style={{ color: 'var(--text)' }}>No check-ins in this period</h2>
-          <p style={{ margin: '10px 0 18px' }}>Patterns appear after a few days of check-ins. You've got this.</p>
-          <button className="btn btn-primary" onClick={() => navigate('/checkin')}>
-            Check in now
+          <h2 style={{ color: 'var(--text)' }}>Nothing noted in this period</h2>
+          <p style={{ margin: '10px 0 18px' }}>Patterns appear once you've noted a few things.</p>
+          <button className="btn btn-primary" onClick={() => navigate('/', { state: { focus: Date.now() } })}>
+            Add something
           </button>
         </div>
       </div>
@@ -250,6 +250,9 @@ export default function Insights() {
 
   const a = summary.averages
   const insights = insightsFrom(summary)
+  const counts = summary.event_counts
+  const goodEvents = summary.events.filter((e) => e.sentiment === 'good').slice(0, 3)
+  const happened = counts.events + entries.filter((e) => e.highlight).length
   const elapsedDays = Math.max(1, Math.min(summary.days_in_range, Math.round((fromISO(to > t ? t : to).getTime() - fromISO(from).getTime()) / 86400000) + 1))
   const hasScales = entries.some((e) => SERIES.some((s) => e[s.key] != null))
   const visible = SERIES.filter((s) => !hidden.has(s.key))
@@ -276,7 +279,7 @@ export default function Insights() {
           )}
         </div>
         <div className="card stat">
-          <span className="label">Check-ins</span>
+          <span className="label">Days noted</span>
           <span className="value">
             {summary.entries_logged}
             <span className="subtle"> / {elapsedDays}</span>
@@ -284,9 +287,11 @@ export default function Insights() {
           <span className="subtle">{Math.round((summary.entries_logged / elapsedDays) * 100)}% of days</span>
         </div>
         <div className="card stat">
-          <span className="label">Average stress</span>
-          <span className="value">{a.stress?.toFixed(1) ?? '—'}</span>
-          <span className="subtle">out of 10</span>
+          <span className="label">What happened</span>
+          <span className="value">{happened}</span>
+          <span className="subtle">
+            {counts.good} good · {counts.mixed} mixed · {counts.bad} bad
+          </span>
         </div>
         <div className="card stat">
           <span className="label">Average sleep</span>
@@ -312,23 +317,25 @@ export default function Insights() {
         </div>
       )}
 
-      <div className="card">
-        <div className="card-head">
-          <h2>Mood {weekly ? 'by week' : 'over time'}</h2>
-          <span className="subtle">{weekly ? 'Weekly average' : 'Each dot is a check-in'}</span>
+      {summary.days_with_mood > 0 && (
+        <div className="card">
+          <div className="card-head">
+            <h2>Mood {weekly ? 'by week' : 'over time'}</h2>
+            <span className="subtle">{weekly ? 'Weekly average' : 'Each dot is a day with a mood'}</span>
+          </div>
+          <div style={{ height: 240 }}>
+            <ResponsiveContainer>
+              <LineChart data={series} margin={{ top: 10, right: 12, bottom: 0, left: -18 }}>
+                <CartesianGrid vertical={false} stroke="var(--grid)" />
+                <XAxis dataKey="label" {...axis} interval="preserveStartEnd" minTickGap={18} />
+                <YAxis domain={[1, 5]} ticks={[1, 2, 3, 4, 5]} {...axis} tickFormatter={(v) => moodInfo(v).label} width={64} />
+                <Tooltip content={<ChartTooltip weekly={weekly} />} cursor={{ stroke: 'var(--border)', strokeWidth: 1 }} />
+                <Line type="monotone" dataKey="mood" name="Mood" stroke="var(--accent)" strokeWidth={2} connectNulls dot={<MoodDot />} activeDot={{ r: 7 }} isAnimationActive={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
         </div>
-        <div style={{ height: 240 }}>
-          <ResponsiveContainer>
-            <LineChart data={series} margin={{ top: 10, right: 12, bottom: 0, left: -18 }}>
-              <CartesianGrid vertical={false} stroke="var(--grid)" />
-              <XAxis dataKey="label" {...axis} interval="preserveStartEnd" minTickGap={18} />
-              <YAxis domain={[1, 5]} ticks={[1, 2, 3, 4, 5]} {...axis} tickFormatter={(v) => moodInfo(v).label} width={64} />
-              <Tooltip content={<ChartTooltip weekly={weekly} />} cursor={{ stroke: 'var(--border)', strokeWidth: 1 }} />
-              <Line type="monotone" dataKey="mood" name="Mood" stroke="var(--accent)" strokeWidth={2} connectNulls dot={<MoodDot />} activeDot={{ r: 7 }} isAnimationActive={false} />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
+      )}
 
       {hasScales && (
         <div className="card">
@@ -377,11 +384,11 @@ export default function Insights() {
                 </thead>
                 <tbody>
                   {series
-                    .filter((p) => p.mood != null)
+                    .filter((p) => p.mood != null || SERIES.some((s) => p[s.key] != null))
                     .map((p) => (
                       <tr key={p.date} style={{ borderTop: '1px solid var(--border)' }}>
                         <td style={{ padding: 6 }}>{fmtShort(p.date)}</td>
-                        <td style={{ padding: 6 }}>{p.mood}</td>
+                        <td style={{ padding: 6 }}>{p.mood ?? '—'}</td>
                         {SERIES.map((s) => (
                           <td key={s.key} style={{ padding: 6 }}>
                             {p[s.key] ?? '—'}
@@ -417,7 +424,7 @@ export default function Insights() {
               <h2>{range === 'month' ? 'Your month in colour' : 'Your year in pixels'}</h2>
             </div>
             {range === 'month' ? (
-              <MonthPixels month={from} entries={byDate} onPick={(d, e) => navigate(e ? `/day/${d}` : `/checkin?date=${d}`)} />
+              <MonthPixels month={from} entries={byDate} onPick={(d) => navigate(`/day/${d}`)} />
             ) : (
               <div className="year-grid">
                 <span />
@@ -439,8 +446,8 @@ export default function Insights() {
                         <span
                           key={iso}
                           className="cell"
-                          title={`${fmt(iso, { month: 'long', day: 'numeric' })}${e ? ` — ${moodInfo(e.mood).label}` : ''}`}
-                          style={e ? { background: moodInfo(e.mood).hex, cursor: 'pointer' } : undefined}
+                          title={`${fmt(iso, { month: 'long', day: 'numeric' })}${e ? ` — ${dayMood(e.mood).label}` : ''}`}
+                          style={e ? { background: dayMood(e.mood).hex, cursor: 'pointer' } : undefined}
                           onClick={() => e && navigate(`/day/${iso}`)}
                         />
                       )
@@ -456,6 +463,10 @@ export default function Insights() {
                   {m.label}
                 </span>
               ))}
+              <span>
+                <i className="mood-dot" style={{ background: NO_MOOD.hex, width: 10, height: 10 }} />
+                {NO_MOOD.label}
+              </span>
             </div>
           </div>
         )}
@@ -535,7 +546,7 @@ export default function Insights() {
           </div>
         )}
 
-        {(summary.highlights.length > 0 || summary.gratitude.length > 0) && (
+        {(goodEvents.length > 0 || summary.highlights.length > 0 || summary.gratitude.length > 0) && (
           <div className="card">
             <div className="card-head">
               <h2>Moments worth remembering</h2>
@@ -547,6 +558,12 @@ export default function Insights() {
                   <span className="affirmation" style={{ fontSize: '1.05rem' }}>
                     “{g.text}”
                   </span>
+                </div>
+              ))}
+              {goodEvents.map((e) => (
+                <div key={e.id} className="stack" style={{ gap: 2 }}>
+                  <span className="subtle">{fmtShort(e.date)}</span>
+                  <span>{e.text}</span>
                 </div>
               ))}
               {summary.highlights

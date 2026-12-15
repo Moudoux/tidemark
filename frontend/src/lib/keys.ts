@@ -5,7 +5,7 @@ export const FIELD_LABELS: Record<KeyField, string> = {
   sleep: 'Sleep',
   emotions: 'Emotions',
   activities: 'Activities',
-  highlight: 'Highlight',
+  highlight: 'Events',
   gratitude: 'Gratitude',
   journal: 'Journal',
 }

@@ -25,7 +25,7 @@ import {
   Wine,
   type LucideIcon,
 } from 'lucide-react'
-import type { Sentiment } from '../lib/api'
+import type { Feel, Sentiment } from '../lib/api'
 
 const ICONS: Record<string, LucideIcon> = {
   work: Briefcase,
@@ -56,13 +56,17 @@ export function ActivityIcon({ name, size = 14 }: { name: string; size?: number 
   return <Icon size={size} strokeWidth={1.75} aria-hidden style={{ flex: 'none' }} />
 }
 
-const SENTIMENT: Record<Sentiment, { icon: LucideIcon; label: string }> = {
+/** Events use good, mixed and bad; old highlights the other three. */
+const SENTIMENT: Record<Sentiment | Feel, { icon: LucideIcon; label: string }> = {
+  good: { icon: Sun, label: 'Good' },
+  mixed: { icon: CloudSun, label: 'Mixed' },
+  bad: { icon: CloudRain, label: 'Bad' },
   positive: { icon: Sun, label: 'Good' },
   neutral: { icon: CloudSun, label: 'Mixed' },
   negative: { icon: CloudRain, label: 'Hard' },
 }
 
-export function SentimentLabel({ sentiment, size = 15 }: { sentiment: Sentiment; size?: number }) {
+export function SentimentLabel({ sentiment, size = 15 }: { sentiment: Sentiment | Feel; size?: number }) {
   const { icon: Icon, label } = SENTIMENT[sentiment]
   return (
     <>

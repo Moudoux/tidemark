@@ -17,10 +17,15 @@ const LABELS: Record<string, string> = {
   mood_summary: 'Summarised your entries',
   log_entry: 'Saved an entry',
   add_journal_note: 'Added a journal note',
+  add_event: 'Added an event',
   'GET /api/entries': 'Listed entries',
   'GET /api/entries/{day}': 'Read a day',
   'PUT /api/entries/{day}': 'Saved an entry',
+  'PATCH /api/entries/{day}': 'Saved an entry',
   'DELETE /api/entries/{day}': 'Deleted an entry',
+  'POST /api/entries/{day}/events': 'Added an event',
+  'PUT /api/entries/{day}/events/{id}': 'Changed an event',
+  'DELETE /api/entries/{day}/events/{id}': 'Deleted an event',
   'GET /api/days': 'Listed the days you logged',
   'GET /api/summary': 'Summarised your entries',
 }
@@ -45,9 +50,17 @@ function describe(c: KeyCall): string {
       return `Summarised ${d.period ? `the last ${d.period}` : range(d.from, d.to).trim() || 'your entries'}${n}`
     case 'log_entry':
     case 'PUT /api/entries/{day}':
+    case 'PATCH /api/entries/{day}':
       return `${c.ok ? 'Saved' : 'Tried to save'} ${day(d.date) || 'an entry'}${fields}`
     case 'add_journal_note':
       return `${c.ok ? 'Added' : 'Tried to add'} a journal note to ${day(d.date) || 'a day'}`
+    case 'add_event':
+    case 'POST /api/entries/{day}/events':
+      return `${c.ok ? 'Added' : 'Tried to add'} an event to ${day(d.date) || 'a day'}${fields}`
+    case 'PUT /api/entries/{day}/events/{id}':
+      return `${c.ok ? 'Changed' : 'Tried to change'} an event on ${day(d.date)}${fields}`
+    case 'DELETE /api/entries/{day}/events/{id}':
+      return `${c.ok ? 'Deleted' : 'Tried to delete'} an event on ${day(d.date)}`
     case 'DELETE /api/entries/{day}':
       return `${c.ok ? 'Deleted' : 'Tried to delete'} ${day(d.date)}`
     case 'GET /api/days':

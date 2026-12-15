@@ -9,7 +9,6 @@ import Journal from './pages/Journal'
 import Login from './pages/Login'
 import Settings from './pages/Settings'
 import Vault from './pages/Vault'
-import Wizard from './pages/Wizard'
 
 function Gate() {
   const { status } = useAuth()
@@ -25,7 +24,6 @@ function Gate() {
   if (status.vault && status.vault !== 'unlocked') return <Vault />
   return (
     <Routes>
-      <Route path="/checkin" element={<Wizard />} />
       <Route element={<Layout />}>
         <Route index element={<Home />} />
         <Route path="/journal" element={<Journal />} />

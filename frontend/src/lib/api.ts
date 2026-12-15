@@ -1,7 +1,28 @@
 export type Sentiment = 'positive' | 'neutral' | 'negative'
 
-export interface EntryData {
-  mood: number
+/** How an event felt. */
+export type Feel = 'good' | 'bad' | 'mixed'
+/** Something that happened, free writing about the day, or an emotion without an event. */
+export type EventKind = 'event' | 'journal' | 'feeling'
+
+export interface EventData {
+  kind: EventKind
+  /** Local time, HH:MM. */
+  time: string | null
+  text: string | null
+  emotions: string[]
+  activities: string[]
+  sentiment: Feel | null
+}
+
+export interface DayEvent extends EventData {
+  id: string
+}
+
+/** A day's own fields, all optional. The 1–10 scales, highlight and journal are from before events. */
+export interface DayFields {
+  /** 1 (rough) to 5 (great). */
+  mood?: number | null
   happiness?: number | null
   stress?: number | null
   energy?: number | null
@@ -16,8 +37,10 @@ export interface EntryData {
   journal?: string | null
 }
 
-export interface Entry extends EntryData {
+export interface Entry extends DayFields {
   date: string
+  /** Sorted by time. Changed one at a time, never with the day's fields. */
+  events: DayEvent[]
   created_at: number
   updated_at: number
 }
@@ -83,7 +106,8 @@ export type SsoMode = 'login' | 'link' | 'setup'
 export interface TagStat {
   name: string
   count: number
-  avg_mood: number
+  /** null when no day with it has a mood. */
+  avg_mood: number | null
   mood_delta: number | null
 }
 
@@ -92,6 +116,7 @@ export interface Summary {
   to: string
   days_in_range: number
   entries_logged: number
+  days_with_mood: number
   averages: {
     mood: number | null
     happiness: number | null
@@ -108,6 +133,9 @@ export interface Summary {
   emotions: TagStat[]
   activities: TagStat[]
   by_weekday: { weekday: string; avg_mood: number | null; count: number }[]
+  event_counts: { events: number; journal_notes: number; feelings: number; good: number; mixed: number; bad: number }
+  /** What happened, newest first. */
+  events: (DayEvent & { date: string })[]
   highlights: { date: string; text: string; sentiment: Sentiment | null }[]
   gratitude: { date: string; text: string }[]
   current_streak: number
@@ -235,7 +263,12 @@ export const api = {
 
   entries: (from: string, to: string) => request<Entry[]>('GET', `/entries${q({ from, to })}`),
   entry: (date: string) => request<Entry>('GET', `/entries/${date}`),
-  saveEntry: (date: string, data: EntryData) => request<Entry>('PUT', `/entries/${date}`, data),
+  /** Change only the given fields; null clears one. Returns null if the day ends up empty. */
+  updateDay: (date: string, changes: Partial<DayFields>) => request<Entry | null>('PATCH', `/entries/${date}`, changes),
+  addEvent: (date: string, e: EventData) => request<Entry>('POST', `/entries/${date}/events`, e),
+  saveEvent: (date: string, id: string, e: EventData) => request<Entry>('PUT', `/entries/${date}/events/${encodeURIComponent(id)}`, e),
+  /** Returns null if nothing else was recorded that day. */
+  deleteEvent: (date: string, id: string) => request<Entry | null>('DELETE', `/entries/${date}/events/${encodeURIComponent(id)}`),
   deleteEntry: (date: string) => request('DELETE', `/entries/${date}`),
   days: () => request<string[]>('GET', '/days'),
   summary: (from: string, to: string, today: string) =>

@@ -36,6 +36,7 @@
   --mood-4: #8dbb8a;
   --mood-5: #5ea89a;
   --mood-empty: #ececee;
+  --mood-none: #c3c3cb;
   --series-1: #4f5bd5;
   --series-2: #d9822b;
   --series-3: #2f9e7a;
@@ -73,6 +74,7 @@
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
     --shadow-lg: 0 1px 3px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.5);
     --mood-empty: #222226;
+    --mood-none: #55555f;
     --series-1: #8b93f0;
     --series-2: #e59a4f;
     --series-3: #4fbf98;
@@ -104,6 +106,7 @@
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-lg: 0 1px 3px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.5);
   --mood-empty: #222226;
+  --mood-none: #55555f;
   --series-1: #8b93f0;
   --series-2: #e59a4f;
   --series-3: #4fbf98;
@@ -792,45 +795,6 @@ div.field > * {
   padding: 4px 0 8px;
 }
 
-.hero-faces {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 20px;
-  max-width: 560px;
-}
-
-.hero-face {
-  border: 1px solid var(--border);
-  background: var(--surface);
-  border-radius: 12px;
-  padding: 14px 4px 10px;
-  cursor: pointer;
-  transition: border-color 0.12s, background 0.12s;
-  display: grid;
-  place-items: center;
-  gap: 6px;
-  font-size: 0.8rem;
-  font-weight: 500;
-  color: var(--text-2);
-  min-width: 0;
-}
-
-.hero-face:hover {
-  border-color: var(--border-strong);
-  background: var(--surface-2);
-  color: var(--text);
-}
-
-.today-card {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-  margin-top: 20px;
-  max-width: 640px;
-}
-
 .week-strip {
   display: grid;
   grid-template-columns: repeat(7, 1fr);
@@ -943,109 +907,6 @@ div.field > * {
   font-size: 0.98rem;
   line-height: 1.55;
   color: var(--text);
-}
-
-/* ---------- wizard ---------- */
-
-.wizard {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  background: var(--bg);
-  display: flex;
-  flex-direction: column;
-  overflow-y: auto;
-}
-
-.wizard-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: max(16px, env(safe-area-inset-top)) 20px 8px;
-  max-width: 720px;
-  width: 100%;
-  margin: 0 auto;
-}
-
-.progress {
-  flex: 1;
-  height: 3px;
-  border-radius: 999px;
-  background: var(--border);
-  overflow: hidden;
-}
-
-.progress > div {
-  height: 100%;
-  border-radius: inherit;
-  background: var(--text);
-  transition: width 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-.wizard-body {
-  flex: 1;
-  width: 100%;
-  max-width: 640px;
-  margin: 0 auto;
-  padding: 24px 20px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 24px;
-}
-
-.wizard-step {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-  animation: rise 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
-
-.wizard-step.back {
-  animation-name: rise-back;
-}
-
-@keyframes rise-back {
-  from {
-    opacity: 0;
-    transform: translateY(-6px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-.wizard-q {
-  font-size: clamp(1.5rem, 4.5vw, 2rem);
-  letter-spacing: -0.03em;
-}
-
-.wizard-hint {
-  color: var(--text-2);
-  font-size: 0.95rem;
-  margin-top: 6px;
-}
-
-.wizard-foot {
-  position: sticky;
-  bottom: 0;
-  width: 100%;
-  padding: 12px 20px max(16px, env(safe-area-inset-bottom));
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border-top: 1px solid var(--border);
-}
-
-.wizard-foot-inner {
-  max-width: 640px;
-  margin: 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
 }
 
 .reaction {
@@ -1193,40 +1054,6 @@ input[type='range'].range.unset::-moz-range-thumb {
   background: var(--bg-soft);
 }
 
-.stepper {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 20px;
-}
-
-.stepper .num {
-  font-size: 2.5rem;
-  font-weight: 600;
-  letter-spacing: -0.03em;
-  font-variant-numeric: tabular-nums;
-  min-width: 120px;
-  text-align: center;
-}
-
-.stepper button {
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-2);
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-  transition: border-color 0.12s, color 0.12s;
-}
-
-.stepper button:hover {
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-
 .sentiment {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1260,21 +1087,100 @@ input[type='range'].range.unset::-moz-range-thumb {
   color: var(--text);
 }
 
-.done-wrap {
-  text-align: center;
-  align-items: center;
+/* ---------- adding things, and a day's list ---------- */
+
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
 }
 
-.done-burst {
-  width: 56px;
-  height: 56px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  margin: 0 auto;
-  background: var(--primary);
-  color: var(--primary-ink);
-  animation: pop 0.3s ease both;
+.composer .segmented {
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.composer-foot > .row:last-child {
+  margin-left: auto;
+}
+
+.time-input {
+  width: auto;
+  padding: 6px 10px;
+}
+
+.events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.event {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.event:first-child {
+  padding-top: 0;
+}
+
+.event:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.event > time {
+  width: 64px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.event-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.event-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mood-tap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mood-tap .label {
+  font-size: 0.9rem;
+  color: var(--text-2);
+}
+
+.mood-tap .mood-option {
+  padding: 10px 4px 8px;
+  gap: 6px;
+}
+
+.day-details > summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--text-2);
 }
 
 /* ---------- insights ---------- */
@@ -1634,18 +1540,6 @@ input[type='range'].range.unset::-moz-range-thumb {
 }
 
 @media (max-width: 560px) {
-  .hero-faces {
-    gap: 6px;
-  }
-  .hero-face {
-    padding: 10px 2px 8px;
-    font-size: 0.7rem;
-  }
-  .hero-face svg {
-    width: 100%;
-    max-width: 36px;
-    height: auto;
-  }
   .week-strip {
     gap: 2px;
   }
