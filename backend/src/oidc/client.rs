@@ -16,7 +16,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use jsonwebtoken::{
-    Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header,
+    Algorithm, AlgorithmFamily, DecodingKey, Header, Validation, decode, decode_header,
     errors::ErrorKind,
     jwk::{AlgorithmParameters, EllipticCurve, Jwk, KeyAlgorithm, PublicKeyUse},
 };
@@ -144,6 +144,46 @@ pub struct Client {
     metadata: Mutex<Option<(Instant, Arc<Metadata>)>>,
 }
 
+/// How often an access token naming a key that isn't known may fetch the
+/// provider's keys again. Anyone can send such tokens to `/api/attention`, so
+/// without this each one would make a request to the provider.
+const ACCESS_TOKEN_REFETCH: Duration = Duration::from_secs(60);
+
+/// The access token's claims that are used (RFC 9068). `iss`, `aud`, `exp` and
+/// `nbf` are checked by `jsonwebtoken` too.
+#[derive(Debug, Deserialize)]
+pub struct AccessClaims {
+    iss: String,
+    pub sub: String,
+    aud: Audience,
+    scope: Option<Value>,
+    scp: Option<Value>,
+}
+
+impl AccessClaims {
+    /// Whether `scope` (space-separated, RFC 9068) or `scp` (a list, or a
+    /// space-separated string) grants `wanted`.
+    fn has_scope(&self, wanted: &str) -> bool {
+        [&self.scope, &self.scp]
+            .into_iter()
+            .flatten()
+            .any(|v| match v {
+                Value::String(s) => s.split(' ').any(|s| s == wanted),
+                Value::Array(list) => list.iter().any(|s| s.as_str() == Some(wanted)),
+                _ => false,
+            })
+    }
+}
+
+/// Why an access token wasn't accepted.
+#[derive(Debug)]
+pub enum AccessRefused {
+    /// A check failed. Only for the log: the caller isn't told which.
+    Invalid(anyhow::Error),
+    /// The provider's keys couldn't be fetched.
+    Unavailable(anyhow::Error),
+}
+
 impl Client {
     pub fn new(cfg: &OidcConfig, redirect_uri: String) -> anyhow::Result<Self> {
         Url::parse(&cfg.issuer).with_context(|| format!("bad issuer URL {}", cfg.issuer))?;
@@ -181,10 +221,21 @@ impl Client {
     /// it's old, or now with `refresh`. Fetched lazily, so Tidemark (and
     /// passkey sign-in) still starts when the provider is down.
     async fn metadata(&self, refresh: bool) -> anyhow::Result<Arc<Metadata>> {
+        self.metadata_younger_than(if refresh { None } else { Some(METADATA_TTL) })
+            .await
+    }
+
+    /// The cached discovery document and keys if they were fetched less than
+    /// `max_age` ago, else (or with `None`) fetched now. Checked and fetched
+    /// under one lock, so requests at once fetch them once.
+    async fn metadata_younger_than(
+        &self,
+        max_age: Option<Duration>,
+    ) -> anyhow::Result<Arc<Metadata>> {
         let mut cached = self.metadata.lock().await;
-        if !refresh
+        if let Some(max_age) = max_age
             && let Some((at, md)) = cached.as_ref()
-            && at.elapsed() < METADATA_TTL
+            && at.elapsed() < max_age
         {
             return Ok(md.clone());
         }
@@ -334,6 +385,84 @@ impl Client {
         }
     }
 
+    /// Checks an RFC 9068 access token for `audience` that grants `scope`:
+    /// the provider's signature, type, issuer, audience (only that one),
+    /// `exp`, `nbf` and `sub`. The ID token's own checks (nonce, `at_hash`,
+    /// audience = client ID) stay in [`Self::verify`]. A token no known key
+    /// verifies fetches the keys again, at most once a minute.
+    pub async fn verify_access_token(
+        &self,
+        token: &str,
+        audience: &str,
+        scope: &str,
+    ) -> Result<AccessClaims, AccessRefused> {
+        let invalid = |e: anyhow::Error| AccessRefused::Invalid(e);
+        // Before the provider is asked: a token that can't be one needs no keys.
+        let header = decode_header(token).map_err(|e| invalid(anyhow!("{e}")))?;
+        check_access_header(&header).map_err(invalid)?;
+        let md = self
+            .metadata(false)
+            .await
+            .map_err(AccessRefused::Unavailable)?;
+        match self.verify_access(&md, token, audience, scope) {
+            Ok(claims) => Ok(claims),
+            Err(Rejected::Key(_)) => {
+                let fresh = self
+                    .metadata_younger_than(Some(ACCESS_TOKEN_REFETCH))
+                    .await
+                    .map_err(AccessRefused::Unavailable)?;
+                self.verify_access(&fresh, token, audience, scope)
+                    .map_err(|e| invalid(e.into_inner()))
+            }
+            Err(Rejected::Other(e)) => Err(invalid(e)),
+        }
+    }
+
+    fn verify_access(
+        &self,
+        md: &Metadata,
+        token: &str,
+        audience: &str,
+        scope: &str,
+    ) -> Result<AccessClaims, Rejected> {
+        let header = decode_header(token).map_err(|e| anyhow!("{e}"))?;
+        check_access_header(&header)?;
+        let alg = header.alg;
+        check!(
+            announced(md, alg),
+            "the provider doesn't announce the algorithm {alg:?}"
+        );
+        // Only the provider's public keys: never a shared secret.
+        check!(
+            alg.family() != AlgorithmFamily::Hmac,
+            "a shared-secret algorithm"
+        );
+        let key = provider_key(md, &header)?;
+
+        let mut validation = Validation::new(alg);
+        validation.leeway = 0;
+        validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["iss", "sub", "aud", "exp"]);
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_audience(&[audience]);
+        let claims = decode::<AccessClaims>(token, &key, &validation)
+            .map_err(|e| match e.kind() {
+                ErrorKind::InvalidSignature => Rejected::Key(anyhow!("bad signature")),
+                _ => Rejected::Other(anyhow!("{e}")),
+            })?
+            .claims;
+
+        check!(claims.iss == self.issuer, "wrong issuer");
+        check!(!claims.sub.is_empty(), "the subject is empty");
+        let only_this = match &claims.aud {
+            Audience::One(aud) => aud == audience,
+            Audience::Many(list) => list.len() == 1 && list[0] == audience,
+        };
+        check!(only_this, "not only for this audience");
+        check!(claims.has_scope(scope), "the scope is missing");
+        Ok(claims)
+    }
+
     /// `client_secret_basic` is the default; `client_secret_post` only if
     /// that's all the provider offers.
     fn secret_in_body(&self, discovery: &Discovery) -> bool {
@@ -378,10 +507,7 @@ impl Client {
         // algorithms the provider announced (and `none` is never one).
         let alg = header.alg;
         check!(
-            md.discovery
-                .id_token_signing_alg_values_supported
-                .iter()
-                .any(|name| name.parse::<Algorithm>().is_ok_and(|a| a == alg)),
+            announced(md, alg),
             "the provider doesn't announce the algorithm {alg:?}"
         );
         let key = if alg.family() == AlgorithmFamily::Hmac {
@@ -389,19 +515,7 @@ impl Client {
             // public key set.
             DecodingKey::from_secret(self.client_secret.as_bytes()).map_err(|e| anyhow!("{e}"))?
         } else {
-            let mut keys = md
-                .keys
-                .iter()
-                .filter(|k| header.kid.is_none() || header.kid == k.common.key_id)
-                .filter(|k| usable(k, alg));
-            let key = keys
-                .next()
-                .ok_or_else(|| Rejected::Key(anyhow!("none of the provider's keys match")))?;
-            check!(
-                keys.next().is_none(),
-                "several of the provider's keys match"
-            );
-            DecodingKey::from_jwk(key).map_err(|e| anyhow!("the provider's key: {e}"))?
+            provider_key(md, &header)?
         };
 
         let mut validation = Validation::new(alg);
@@ -450,6 +564,48 @@ impl Client {
         }
         Ok(claims)
     }
+}
+
+/// The header of an RFC 9068 access token: `typ` is `at+jwt` (or its media
+/// type `application/at+jwt`, as the ID token check takes `application/jwt`),
+/// so an ID token is never taken for one.
+fn check_access_header(header: &Header) -> anyhow::Result<()> {
+    ensure!(
+        header.typ.as_deref().is_some_and(|t| {
+            t.eq_ignore_ascii_case("at+jwt") || t.eq_ignore_ascii_case("application/at+jwt")
+        }),
+        "not an access token"
+    );
+    ensure!(header.cty.is_none(), "unexpected content type");
+    ensure!(header.crit.is_none(), "unsupported critical header");
+    Ok(())
+}
+
+/// Whether the provider announces `alg` for its tokens. Names that aren't
+/// known here (`none` among them) never match.
+fn announced(md: &Metadata, alg: Algorithm) -> bool {
+    md.discovery
+        .id_token_signing_alg_values_supported
+        .iter()
+        .any(|name| name.parse::<Algorithm>().is_ok_and(|a| a == alg))
+}
+
+/// The one key in the provider's set that checks this token's signature: the
+/// one its `kid` names (any, without one) that fits its algorithm.
+fn provider_key(md: &Metadata, header: &Header) -> Result<DecodingKey, Rejected> {
+    let mut keys = md
+        .keys
+        .iter()
+        .filter(|k| header.kid.is_none() || header.kid == k.common.key_id)
+        .filter(|k| usable(k, header.alg));
+    let key = keys
+        .next()
+        .ok_or_else(|| Rejected::Key(anyhow!("none of the provider's keys match")))?;
+    check!(
+        keys.next().is_none(),
+        "several of the provider's keys match"
+    );
+    DecodingKey::from_jwk(key).map_err(|e| Rejected::Other(anyhow!("the provider's key: {e}")))
 }
 
 /// Whether a key from the provider's set is one to check `alg` signatures with.

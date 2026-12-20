@@ -28,6 +28,9 @@ pub enum AppError {
     Locked(VaultState),
     #[error("{0}")]
     TooManyRequests(String),
+    /// Something Tidemark depends on (the OpenID provider) can't be reached.
+    #[error("{0}")]
+    Unavailable(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -56,6 +59,7 @@ impl IntoResponse for AppError {
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Locked(_) => StatusCode::LOCKED,
             AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            AppError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 StatusCode::INTERNAL_SERVER_ERROR

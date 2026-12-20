@@ -59,6 +59,8 @@ Secrets (`ENCRYPTION_KEY`, `DATABASE_URL`, `SETUP_TOKEN`, `OIDC_CLIENT_SECRET`) 
 | `TIDEMARK_OIDC_CA_FILE` | — | PEM file with extra CA certificates to trust, *in addition to* the system's roots, when talking to the issuer (for a private CA) |
 | `TIDEMARK_OIDC_AUTO_REGISTER` | `false` | `true`: a sign-in by an identity nobody has linked yet creates a new account for it, with its own empty diary. Never creates the first account. |
 | `TIDEMARK_OIDC_ALLOWED_GROUPS` | — | Comma-separated group names. If set, every single sign-on (sign-in, linking, setup, auto-registration) needs at least one of them in the ID token's `groups` claim, and the `groups` scope is requested. |
+| `TIDEMARK_ATTENTION_AUDIENCE` | — | The API (resource) the provider issues access tokens for, exactly as their `aud` says (e.g. `https://devops.lan/attention`). Turns on [`GET /api/attention`](#attention-for-another-sites-banner) together with `TIDEMARK_ATTENTION_ORIGIN`: set both or neither, and only with `TIDEMARK_OIDC_ISSUER`, or Tidemark refuses to start. |
+| `TIDEMARK_ATTENTION_ORIGIN` | — | The one origin (`https://devops.lan`, no path) whose pages may read `GET /api/attention` (CORS) |
 | `TIDEMARK_STATIC_DIR` | `./static` (`/app/static` in Docker) | Built frontend |
 | `TIDEMARK_TRUSTED_PROXIES` | — | Comma-separated IPs or CIDRs (`10.0.0.0/8`, `::1`) of reverse proxies whose `X-Forwarded-For` names the client, for throttling wrong API keys. Empty: the TCP peer is the client. Behind a proxy, list the proxy's address here (on the Pi, nginx's), or every client shares the proxy's limit. |
 | `TZ` | UTC | Timezone the MCP tools use for "today" |
@@ -84,6 +86,26 @@ By default only linked identities can sign in. Set `TIDEMARK_OIDC_AUTO_REGISTER=
 - Every account is an ordinary, separate diary. The owner has no extra powers in the app: no account can see or change another's entries, API keys, passkeys or sessions, and API keys and MCP only reach their own account. The only thing that defaults to the owner is `tidemark login-link` without a username.
 
 Once single sign-on works, you can set `TIDEMARK_PASSKEY_LOGIN=false` to show only the single sign-on button. Your passkeys stay stored, so setting it back to `true` brings them back.
+
+### Attention, for another site's banner
+
+With `TIDEMARK_ATTENTION_AUDIENCE` and `TIDEMARK_ATTENTION_ORIGIN` set, a page on that origin (a landing page that signs in to the same provider as a public client) can ask whether your diary needs unlocking:
+
+```http
+GET /api/attention
+Authorization: Bearer <access token>
+```
+
+```json
+{"actions": [{"id": "vault_locked", "title": "Unlock your diary", "detail": "Entries can't be read or saved until you do", "path": "/"}]}
+```
+
+- Only an RFC 9068 access token from the provider counts (`typ` `at+jwt`), signed with one of its keys and an algorithm it announces, from its issuer, for exactly `TIDEMARK_ATTENTION_AUDIENCE` (a string or a list of one), unexpired, with `sub` and the permission `attention.read` in `scope` or `scp`. Session cookies and API keys are ignored here, and the token is refused everywhere else (it is no API key).
+- A locked diary gives one `vault_locked` action. Unlocked, not set up yet, or an identity nobody has linked (matched by issuer and `sub`) give `[]`. Nobody is created.
+- `401` for a missing or bad token, without saying which check failed; `503` when the provider's keys can't be fetched; `404` when the settings aren't set. A token naming a key Tidemark doesn't know fetches the provider's keys again at most once a minute.
+- CORS for `TIDEMARK_ATTENTION_ORIGIN` only, on every answer of this route (`OPTIONS` preflight included, which needs no token); never `*` or credentials, and no other route has CORS. Answers are `no-store` and count as no activity: nothing is recorded or extended.
+
+In Pocket ID: an API with that identifier and the permission `attention.read`, and the landing page's public client given access to it.
 
 ### Locked out?
 

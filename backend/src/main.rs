@@ -1,6 +1,7 @@
 mod activity;
 #[cfg(test)]
 mod activity_tests;
+mod attention;
 mod auth;
 mod backup;
 #[cfg(test)]
@@ -179,6 +180,15 @@ fn router(state: AppState) -> Router {
             state.clone(),
             throttle::bearer,
         ))
+        // After the route layers, so neither applies: its bearer token is an
+        // access token from the OpenID provider, never an API key, and a call
+        // isn't a key's activity (`attention.rs`).
+        .route(
+            "/attention",
+            get(attention::get).options(attention::preflight).layer(
+                middleware::from_fn_with_state(state.clone(), attention::headers),
+            ),
+        )
         .fallback(|| async { error::AppError::NotFound });
     let mcp =
         Router::new()

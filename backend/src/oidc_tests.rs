@@ -41,8 +41,8 @@ use crate::{
     oidc,
 };
 
-const CLIENT_ID: &str = "tidemark-test";
-const CLIENT_SECRET: &str = "test-client-secret";
+pub(crate) const CLIENT_ID: &str = "tidemark-test";
+pub(crate) const CLIENT_SECRET: &str = "test-client-secret";
 pub(crate) const ORIGIN: &str = "http://localhost:8080";
 
 // ---------------------------------------------------------------------------
@@ -152,16 +152,16 @@ struct Grant {
 }
 
 /// What the provider does; tests change it through `Mock::st`.
-struct MockState {
-    key: TestKey,
-    kid: String,
+pub(crate) struct MockState {
+    pub(crate) key: TestKey,
+    pub(crate) kid: String,
     /// More keys in the JWKS, besides the signing key.
     extra_keys: Vec<Value>,
     /// Claims to change in every ID token; `null` removes the claim.
     overrides: Map<String, Value>,
     /// What discovery says, if not the default.
     discovery_issuer: Option<String>,
-    algorithms: Vec<String>,
+    pub(crate) algorithms: Vec<String>,
     auth_methods: Vec<String>,
     /// Answer the token request with this status instead.
     token_status: Option<StatusCode>,
@@ -173,18 +173,18 @@ struct MockState {
     unsigned: bool,
     grants: HashMap<String, Grant>,
     discovery_requests: u32,
-    jwks_requests: u32,
+    pub(crate) jwks_requests: u32,
     token_requests: u32,
 }
 
 #[derive(Clone)]
-struct Mock {
-    issuer: String,
+pub(crate) struct Mock {
+    pub(crate) issuer: String,
     state: Arc<Mutex<MockState>>,
 }
 
 impl Mock {
-    fn st(&self) -> MutexGuard<'_, MockState> {
+    pub(crate) fn st(&self) -> MutexGuard<'_, MockState> {
         self.state.lock().unwrap()
     }
 
@@ -335,7 +335,7 @@ async fn spawn_mock() -> Mock {
 
 pub(crate) struct Harness {
     pub(crate) state: AppState,
-    mock: Mock,
+    pub(crate) mock: Mock,
     _dir: TempDir,
 }
 
@@ -371,6 +371,7 @@ fn config(issuer: &str, setup_token: Option<&str>, passkey_login: bool) -> Confi
             allowed_groups: vec![],
         }),
         trusted_proxies: Default::default(),
+        attention: None,
     }
 }
 
@@ -398,7 +399,7 @@ async fn harness_with(setup_token: Option<&str>, passkey_login: bool) -> Harness
 }
 
 /// `tweak` adjusts the single sign-on settings (auto-register, groups).
-async fn harness_custom(
+pub(crate) async fn harness_custom(
     setup_token: Option<&str>,
     passkey_login: bool,
     tweak: impl FnOnce(&mut OidcConfig),

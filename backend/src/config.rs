@@ -25,6 +25,58 @@ pub struct Config {
     /// throttling failed API key checks (`throttle.rs`). Empty: the TCP peer
     /// is the client.
     pub trusted_proxies: TrustedProxies,
+    /// `GET /api/attention` for another site's banner (`attention.rs`). Off
+    /// unless both of its settings are set.
+    pub attention: Option<AttentionConfig>,
+}
+
+/// `TIDEMARK_ATTENTION_AUDIENCE` and `TIDEMARK_ATTENTION_ORIGIN`.
+#[derive(Clone, Debug)]
+pub struct AttentionConfig {
+    /// The API the provider issues access tokens for: their `aud`, exactly.
+    pub audience: String,
+    /// The one origin whose pages may read the answer (CORS), as
+    /// `scheme://host[:port]`.
+    pub origin: String,
+}
+
+impl AttentionConfig {
+    /// Both settings or neither; with them, single sign-on, whose provider
+    /// issues the tokens.
+    fn from_vars(
+        audience: Option<String>,
+        origin: Option<String>,
+        oidc: bool,
+    ) -> Result<Option<Self>> {
+        let (audience, origin) = match (audience, origin) {
+            (None, None) => return Ok(None),
+            (Some(a), Some(o)) => (a.trim().to_string(), o.trim().to_string()),
+            _ => bail!(
+                "TIDEMARK_ATTENTION_AUDIENCE and TIDEMARK_ATTENTION_ORIGIN go together: \
+                 set both, or neither"
+            ),
+        };
+        if !oidc {
+            bail!(
+                "TIDEMARK_ATTENTION_AUDIENCE and TIDEMARK_ATTENTION_ORIGIN need single sign-on \
+                 (TIDEMARK_OIDC_ISSUER): its provider issues the tokens they accept"
+            );
+        }
+        let url: Url = origin.parse().with_context(|| {
+            format!("TIDEMARK_ATTENTION_ORIGIN must be an origin such as https://example.com, got {origin}")
+        })?;
+        let serialized = url.origin().ascii_serialization();
+        if !matches!(url.scheme(), "http" | "https") || serialized != origin.trim_end_matches('/') {
+            bail!(
+                "TIDEMARK_ATTENTION_ORIGIN must be an origin such as https://example.com \
+                 (no path), got {origin}"
+            );
+        }
+        Ok(Some(Self {
+            audience,
+            origin: serialized,
+        }))
+    }
 }
 
 /// Single sign-on through any OpenID Connect provider (authorization code flow
@@ -201,6 +253,11 @@ impl Config {
         let cookie_secure = bool_var("TIDEMARK_COOKIE_SECURE", rp_origin.scheme() == "https")?;
         let passkey_login = bool_var("TIDEMARK_PASSKEY_LOGIN", true)?;
         let oidc = OidcConfig::from_env()?;
+        let attention = AttentionConfig::from_vars(
+            var("TIDEMARK_ATTENTION_AUDIENCE"),
+            var("TIDEMARK_ATTENTION_ORIGIN"),
+            oidc.is_some(),
+        )?;
         if !passkey_login && oidc.is_none() {
             bail!(
                 "TIDEMARK_PASSKEY_LOGIN=false needs single sign-on (TIDEMARK_OIDC_ISSUER), \
@@ -231,6 +288,7 @@ impl Config {
                 &var("TIDEMARK_TRUSTED_PROXIES").unwrap_or_default(),
             )
             .map_err(|e| anyhow::anyhow!("TIDEMARK_TRUSTED_PROXIES: {e}"))?,
+            attention,
         })
     }
 
@@ -287,6 +345,48 @@ mod tests {
         }
         fs::remove_file(&path).unwrap();
         assert!(!readable_by_others(p));
+    }
+
+    #[test]
+    fn attention_settings_go_together_and_need_single_sign_on() {
+        let s = |v: &str| Some(v.to_string());
+        let aud = "https://devops.lan/attention";
+        assert!(
+            AttentionConfig::from_vars(None, None, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            AttentionConfig::from_vars(None, None, false)
+                .unwrap()
+                .is_none()
+        );
+        let a = AttentionConfig::from_vars(s(aud), s("https://devops.lan"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.audience, aud);
+        assert_eq!(a.origin, "https://devops.lan");
+        // A trailing slash is still the origin; the port is kept.
+        let a = AttentionConfig::from_vars(s(aud), s("http://localhost:8000/"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.origin, "http://localhost:8000");
+        for (audience, origin, oidc, says) in [
+            (s(aud), None, true, "go together"),
+            (None, s("https://devops.lan"), true, "go together"),
+            (
+                s(aud),
+                s("https://devops.lan"),
+                false,
+                "need single sign-on",
+            ),
+            (s(aud), s("https://devops.lan/page"), true, "no path"),
+            (s(aud), s("devops.lan"), true, "must be an origin"),
+            (s(aud), s("ftp://devops.lan"), true, "must be an origin"),
+        ] {
+            let e = AttentionConfig::from_vars(audience, origin.clone(), oidc).unwrap_err();
+            assert!(format!("{e:#}").contains(says), "{origin:?}: {e:#}");
+        }
     }
 
     #[test]

@@ -15,6 +15,8 @@
 
 mod client;
 
+pub use client::AccessRefused;
+
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -81,6 +83,21 @@ impl Provider {
 
     pub fn issuer(&self) -> &str {
         &self.cfg.issuer
+    }
+
+    /// The `sub` of a valid access token for `audience` that grants `scope`
+    /// (see [`client::Client::verify_access_token`]).
+    pub async fn access_token_subject(
+        &self,
+        token: &str,
+        audience: &str,
+        scope: &str,
+    ) -> Result<String, AccessRefused> {
+        Ok(self
+            .client
+            .verify_access_token(token, audience, scope)
+            .await?
+            .sub)
     }
 
     /// `TIDEMARK_OIDC_ALLOWED_GROUPS`, when set, gates every sign-in.
