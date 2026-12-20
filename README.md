@@ -164,7 +164,7 @@ Manage them in **Settings → Encryption & unlocking**. The full design, threat 
 
 The first start of a version that seals the data keys with the server key as well (database migration 6) upgrades existing diaries by itself. After that, the server key file is needed for every unlock, and **older versions can't unlock diaries any more**: they start, but call every passphrase wrong. Copy the database and back up the key file before upgrading.
 
-**Days with several events** need no database migration: they're stored inside each day's encrypted entry, and older days are read as they are. Going back to an older version works for reading, with two catches: it shows days without a mood as "Rough", and **saving a day there deletes its events**. So before upgrading, stop Tidemark and copy all of `data/` (the `-wal` file next to the database can hold recent entries).
+**Days with several events** need no database migration: they're stored inside each day's encrypted entry, and older days are read as they are. Going back to an older version works for reading, with two catches: it shows days without a mood as "Rough", and **saving a day there deletes its events**. So before upgrading, take a `snapshot` (see [Backups](#backups)), or stop Tidemark and copy all of `data/` (the `-wal` file next to the database can hold recent entries).
 
 ## Security model
 
@@ -181,7 +181,30 @@ The first start of a version that seals the data keys with the server key as wel
 - **TLS** (to the OpenID provider and Postgres): rustls with the aws-lc-rs provider, which offers the post-quantum hybrid key exchange X25519MLKEM768 first. No OpenSSL or ring is built in.
 - **Threat model**: a stolen disk, database or backup can't reveal mood scores, tags or any text, even together with the server key (though with it, weak passphrases can be guessed offline). Someone who controls the *running* server while you're unlocked can, because the server has to decrypt entries to show them to you and to the MCP tools. On a small server, use zram or no swap so keys in memory can't be paged to disk; the process already refuses core dumps.
 
-**Back up** all of `data/`, with Tidemark stopped (or your Postgres database) **and** the server key file (kept somewhere else), and make sure every user has kept their recovery code.
+## Backups
+
+A backup is the database **and** the server key file, kept apart (together they're the same as a stolen disk). Make sure every user has kept their recovery code too.
+
+Take the database copy with `snapshot` while Tidemark runs. Stopping it would lock every diary until its user unlocks again. It copies the SQLite database with `VACUUM INTO` into one consistent file, entries still in the `-wal` file included, and writes `OUT_FILE.tmp` (mode 0600) first, then renames it, so a half copy never has the final name. Run it in the server's container, so it finds the same database (`TIDEMARK_DATABASE_URL`):
+
+```sh
+docker exec tidemark /app/tidemark snapshot /data/backup.db   # then back up data/backup.db, not tidemark.db
+```
+
+It needs nothing but write access to the folder of `OUT_FILE` (the image's root filesystem can be read only). For Postgres, it refuses: use `pg_dump`.
+
+Before trusting a copy, or after restoring one, check it against the server key:
+
+```sh
+TIDEMARK_ENCRYPTION_KEY_FILE=secrets/tidemark.key tidemark check-backup backup.db
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/backup.db:/b/backup.db:ro" \
+  -v "$PWD/secrets/tidemark.key:/b/key:ro" -e TIDEMARK_ENCRYPTION_KEY_FILE=/b/key \
+  ghcr.io/moudoux/tidemark:latest check-backup /b/backup.db
+```
+
+It opens the copy read only and checks SQLite's `integrity_check` and `foreign_key_check`, that its schema is this version's or older, and that the key is the database's (the check the server makes at startup). It prints counts only (users, diaries with a vault, days), never names or entries. To restore, stop Tidemark, put the copy in place of `data/tidemark.db` (and remove its old `-wal` and `-shm` files), and start it with the same key. Each user then unlocks as after any restart.
+
+Copying all of `data/` with Tidemark stopped works too.
 
 ## Development
 
@@ -210,6 +233,7 @@ backend/    Rust (axum, sqlx Any: SQLite/Postgres, webauthn-rs, XChaCha20-Poly13
   src/entries.rs  days and their events: CRUD + encryption, applying each key's limits
   src/stats.rs    insights & streaks
   src/mcp.rs      MCP server (Streamable HTTP, JSON responses)
+  src/backup.rs   snapshot and check-backup: copying the live database, checking a copy
 frontend/   React + Vite + TypeScript, recharts
 Dockerfile  cross-compiled static musl binary on distroless (amd64, arm64)
 ```

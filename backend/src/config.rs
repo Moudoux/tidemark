@@ -210,8 +210,7 @@ impl Config {
 
         Ok(Self {
             bind: var("TIDEMARK_BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
-            database_url: var_or_file("TIDEMARK_DATABASE_URL")?
-                .unwrap_or_else(|| "sqlite://data/tidemark.db".into()),
+            database_url: Self::database_url()?,
             rp_id,
             rp_name: var("TIDEMARK_RP_NAME").unwrap_or_else(|| "Tidemark".into()),
             rp_origin,
@@ -241,6 +240,14 @@ impl Config {
             "{}/api/auth/oidc/callback",
             self.rp_origin.origin().ascii_serialization()
         )
+    }
+
+    /// `TIDEMARK_DATABASE_URL` (or `_FILE`), else `data/tidemark.db`. On its
+    /// own so `snapshot` finds the server's database without the rest of the
+    /// configuration.
+    pub fn database_url() -> Result<String> {
+        Ok(var_or_file("TIDEMARK_DATABASE_URL")?
+            .unwrap_or_else(|| "sqlite://data/tidemark.db".into()))
     }
 
     pub fn encryption_key() -> Result<Zeroizing<String>> {

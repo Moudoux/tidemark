@@ -308,7 +308,8 @@ warns at startup if its group or others can read it.
   bodies of the unlock endpoints must not reach access logs.
 - **Restarts**: plan for them. Every user has to unlock again after an update or
   a power cut, and their API keys and MCP stop working until they do.
-- **Backups**: back up the database as before, and the server key file once,
+- **Backups**: back up the database (`tidemark snapshot`, which copies it while
+  the server runs, so nobody has to unlock again), and the server key file once,
   somewhere else. Without the key file a database backup is unreadable to
   anyone, including you. Database backups from before the server key's layer
   was added don't have that protection: a weak passphrase can be guessed from

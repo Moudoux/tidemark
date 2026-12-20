@@ -172,6 +172,11 @@ pub const WRAP_KEK: i64 = 1;
 /// `unlockers.wrap_format`: the same, sealed again with the server key.
 pub const WRAP_SERVER: i64 = 2;
 
+/// The newest migration this build knows.
+pub fn latest_migration() -> i64 {
+    MIGRATIONS.last().map_or(0, |m| m.0)
+}
+
 fn pg_sql(sqlite: &str) -> String {
     sqlite
         .replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
@@ -236,6 +241,26 @@ impl Db {
         let db = Self { pool, backend };
         db.migrate().await?;
         Ok(db)
+    }
+
+    /// A SQLite file opened read only and immutable, as found: nothing is
+    /// migrated or written, not even a `-wal` or `-shm` file (`backup.rs`).
+    pub async fn open_read_only(path: &Path) -> Result<Self, sqlx::Error> {
+        use sqlx::ConnectOptions;
+        sqlx::any::install_default_drivers();
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .immutable(true);
+        // The URL form, percent-encoded, is what the Any driver takes.
+        let pool = AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(opts.to_url_lossy().as_str())
+            .await?;
+        Ok(Self {
+            pool,
+            backend: Backend::Sqlite,
+        })
     }
 
     async fn migrate(&self) -> Result<()> {

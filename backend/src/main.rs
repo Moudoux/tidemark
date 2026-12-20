@@ -2,6 +2,9 @@ mod activity;
 #[cfg(test)]
 mod activity_tests;
 mod auth;
+mod backup;
+#[cfg(test)]
+mod backup_tests;
 #[cfg(test)]
 mod compat_tests;
 mod config;
@@ -74,32 +77,47 @@ const WRONG_KEY: &str =
 /// instead of discovering it later as "decryption failed" on every request.
 /// Nothing may be sealed with the key before this has passed.
 async fn verify_key(db: &Db, cipher: &Cipher) -> Result<()> {
-    let sealed = match db.get_meta("key_check").await? {
-        Some(sealed) => sealed,
-        None => {
-            // A database that already holds data says which key is right. One
-            // value that opens is enough: a damaged row isn't a wrong key.
-            let existing = db.server_sealed().await?;
-            let opens = |(aad, sealed): &(String, Vec<u8>)| cipher.decrypt(aad, sealed).is_ok();
-            if !existing.is_empty() && !existing.iter().any(opens) {
-                bail!(WRONG_KEY);
-            }
-            db.init_meta("key_check", cipher.encrypt("meta:key_check", KEY_CHECK)?)
-                .await?;
-            tracing::info!("initialised encryption key check");
-            // Another instance may have been first: check what is stored.
-            db.get_meta("key_check")
-                .await?
-                .context("the key check wasn't stored")?
+    if db.get_meta("key_check").await?.is_none() {
+        if !opens_server_sealed(db, cipher).await? {
+            bail!(WRONG_KEY);
         }
-    };
-    let plain = cipher
-        .decrypt("meta:key_check", &sealed)
-        .context(WRONG_KEY)?;
-    if *plain != KEY_CHECK {
-        bail!("key check mismatch");
+        db.init_meta("key_check", cipher.encrypt("meta:key_check", KEY_CHECK)?)
+            .await?;
+        tracing::info!("initialised encryption key check");
+    }
+    // Another instance may have been first: check what is stored.
+    let sealed = db
+        .get_meta("key_check")
+        .await?
+        .context("the key check wasn't stored")?;
+    if !opens_key_check(cipher, &sealed) {
+        bail!(WRONG_KEY);
     }
     Ok(())
+}
+
+/// [`verify_key`] without writing (a backup is opened read only): whether
+/// `cipher` opens the key check, or, in a database that has none, what is
+/// sealed with the server key.
+pub(crate) async fn key_matches(db: &Db, cipher: &Cipher) -> Result<bool> {
+    Ok(match db.get_meta("key_check").await? {
+        Some(sealed) => opens_key_check(cipher, &sealed),
+        None => opens_server_sealed(db, cipher).await?,
+    })
+}
+
+fn opens_key_check(cipher: &Cipher, sealed: &[u8]) -> bool {
+    cipher
+        .decrypt("meta:key_check", sealed)
+        .is_ok_and(|plain| *plain == KEY_CHECK)
+}
+
+/// A database that already holds data says which key is right (true when it
+/// holds none). One value that opens is enough: a damaged row isn't a wrong key.
+async fn opens_server_sealed(db: &Db, cipher: &Cipher) -> Result<bool> {
+    let existing = db.server_sealed().await?;
+    let opens = |(aad, sealed): &(String, Vec<u8>)| cipher.decrypt(aad, sealed).is_ok();
+    Ok(existing.is_empty() || existing.iter().any(opens))
 }
 
 fn router(state: AppState) -> Router {
@@ -371,7 +389,9 @@ fn usage() {
          Usage:\n  tidemark [serve]           Run the server (configured via TIDEMARK_* env vars)\n  \
          tidemark gen-key <path>    Write a new random encryption key to <path> (mode 0400)\n  \
          tidemark login-link [user] Print a one-time sign-in link (terminal only)\n  \
-         tidemark healthcheck       Exit 0 if the local server is healthy"
+         tidemark healthcheck       Exit 0 if the local server is healthy\n  \
+         tidemark snapshot OUT_FILE Copy the database while the server runs (SQLite)\n  \
+         tidemark check-backup DB   Check a copy against the server key (counts only)"
     );
 }
 
@@ -411,6 +431,18 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("healthcheck") => healthcheck().await,
+        Some("snapshot") => {
+            let (Some(out), None) = (args.get(1), args.get(2)) else {
+                bail!("usage: tidemark snapshot OUT_FILE");
+            };
+            backup::snapshot_command(out).await
+        }
+        Some("check-backup") => {
+            let (Some(file), None) = (args.get(1), args.get(2)) else {
+                bail!("usage: TIDEMARK_ENCRYPTION_KEY_FILE=KEY tidemark check-backup DB_FILE");
+            };
+            backup::check_command(file).await
+        }
         Some("login-link") => {
             // Before touching the database, so a piped run has no side effects.
             auth::require_terminal()?;
@@ -424,7 +456,10 @@ async fn main() -> Result<()> {
         }
         Some(other) => {
             usage();
-            bail!("unknown command {other}")
+            bail!(
+                "unknown command {other}; use serve, gen-key PATH, login-link [USER], healthcheck, \
+                 snapshot OUT_FILE or check-backup DB_FILE"
+            )
         }
     }
 }
