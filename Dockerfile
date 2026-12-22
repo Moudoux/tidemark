@@ -14,7 +14,7 @@ ARG XX_VERSION=1.10.0
 # ---------- frontend ----------
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS web
 WORKDIR /web
-RUN npm install -g pnpm@12.23.0
+RUN npm install -g pnpm@12.29.0
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
