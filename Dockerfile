@@ -8,7 +8,7 @@
 
 # Rust as in rust-toolchain.toml (which the image doesn't read).
 ARG RUST_VERSION=1.100.1
-ARG NODE_VERSION=24
+ARG NODE_VERSION=26
 ARG XX_VERSION=1.10.0
 
 # ---------- frontend ----------

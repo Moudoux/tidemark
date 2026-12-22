@@ -230,7 +230,7 @@ Copying all of `data/` with Tidemark stopped works too.
 
 ## Development
 
-Requires Rust (the version in `rust-toolchain.toml`, which rustup installs by itself) with a C compiler for AWS-LC, Node 24+ and pnpm, plus optionally `just`, `watchexec` and `cargo-audit`.
+Requires Rust (the version in `rust-toolchain.toml`, which rustup installs by itself) with a C compiler for AWS-LC, Node 26+ and pnpm, plus optionally `just`, `watchexec` and `cargo-audit`.
 
 ```sh
 cp .env.example .env
