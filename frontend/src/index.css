@@ -834,6 +834,7 @@ div.field > * {
 
 .center-screen {
   min-height: 100dvh;
+  padding: 16px;
   display: grid;
   place-items: center;
 }
@@ -1744,6 +1745,11 @@ input[type='range'].range.unset::-moz-range-thumb {
   overflow-y: auto;
   box-shadow: var(--shadow-lg);
   animation: pop 0.18s ease both;
+}
+
+/* It takes the focus itself when it has no field for it. */
+.modal:focus {
+  outline: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

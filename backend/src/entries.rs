@@ -11,7 +11,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 
 use uuid::Uuid;
@@ -249,6 +249,23 @@ pub struct Entry {
     pub updated_at: i64,
 }
 
+/// Read an [`EntryData`] or [`Event`] a client sent. The error names the field
+/// that doesn't fit, never its value, which serde's own message quotes: it
+/// ends up in the key's activity log.
+pub fn from_client<T: DeserializeOwned>(fields: &Value) -> AppResult<T> {
+    T::deserialize(fields).map_err(|_| {
+        let wrong = fields
+            .as_object()
+            .into_iter()
+            .flatten()
+            .find(|(k, v)| T::deserialize(&json!({ k.as_str(): v })).is_err());
+        AppError::BadRequest(match wrong {
+            Some((k, _)) => format!("'{k}' has the wrong type or an unknown value"),
+            None => "expected an object with an entry's fields".into(),
+        })
+    })
+}
+
 pub fn parse_day(s: &str) -> AppResult<Day> {
     Day::parse(s)
         .ok_or_else(|| AppError::BadRequest(format!("'{s}' is not a date (expected YYYY-MM-DD)")))
@@ -448,8 +465,7 @@ pub async fn update(
             }
         }
     }
-    let data: EntryData = serde_json::from_value(merged)
-        .map_err(|e| AppError::BadRequest(format!("invalid entry: {e}")))?;
+    let data: EntryData = from_client(&merged)?;
     store(state, auth, day, data.validate()?).await
 }
 

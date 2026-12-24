@@ -165,7 +165,7 @@ function insightsFrom(s: Summary, entries: Entry[]): string[] {
   if (s.mood_trend != null && s.mood_trend <= -0.3) out.push(`Your mood dipped a little during this period. That's okay: noticing it is the first step to turning the tide.`)
   const wd = s.by_weekday.filter((w) => w.avg_mood != null && w.count >= 2).sort((a, b) => b.avg_mood! - a.avg_mood!)
   const full: Record<string, string> = { Mon: 'Monday', Tue: 'Tuesday', Wed: 'Wednesday', Thu: 'Thursday', Fri: 'Friday', Sat: 'Saturday', Sun: 'Sunday' }
-  if (wd.length >= 3) out.push(`${full[wd[0].weekday]}s are usually your brightest days.`)
+  if (wd.length >= 3 && wd[0].avg_mood! > wd[1].avg_mood!) out.push(`${full[wd[0].weekday]}s are usually your brightest days.`)
   if (s.current_streak >= 3) out.push(`You're on a ${s.current_streak}-day streak. Consistency like that builds real self-knowledge.`)
   const topGood = s.emotions.find((e) => EMOTIONS.pleasant.includes(e.name))
   if (topGood && topGood.count >= 2) out.push(`You felt ${topGood.name} on ${topGood.count} days. Notice what brings that on.`)

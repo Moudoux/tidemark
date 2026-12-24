@@ -19,7 +19,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { CopyButton, Modal, Segmented } from '../components/Controls'
+import { CopyButton, LoadError, Modal, Segmented } from '../components/Controls'
 import { KeyActivity } from '../components/KeyActivity'
 import { KeyForm } from '../components/KeyForm'
 import { api, type ApiKey, type Passkey, type SsoIdentity, type VaultInfo } from '../lib/api'
@@ -83,9 +83,11 @@ function McpSnippets({ apiKey }: { apiKey: string }) {
 export default function Settings() {
   const { user, setUser, refresh, status } = useAuth()
   const sso = status?.sso ?? null
-  const [passkeys, setPasskeys] = useState<Passkey[]>([])
-  const [identities, setIdentities] = useState<SsoIdentity[]>([])
-  const [keys, setKeys] = useState<ApiKey[]>([])
+  const [passkeys, setPasskeys] = useState<Passkey[] | null>(null)
+  const [identities, setIdentities] = useState<SsoIdentity[] | null>(null)
+  const [keys, setKeys] = useState<ApiKey[] | null>(null)
+  // Shown, so that a failed load doesn't pass for "no keys".
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [name, setName] = useState(user?.display_name ?? '')
   // A notice from the single sign-on redirect stays until the next message replaces it.
   const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(() => (sso ? takeSsoNotice(sso.provider_name) : null))
@@ -104,10 +106,11 @@ export default function Settings() {
   const { choice } = useTheme()
 
   const load = () => {
-    api.vault().then(setVault).catch(() => null)
-    api.passkeys().then(setPasskeys).catch(() => null)
-    api.apiKeys().then(setKeys).catch(() => null)
-    api.ssoIdentities().then(setIdentities).catch(() => null)
+    const failed = (e: unknown) => setLoadError(e instanceof Error ? e.message : String(e))
+    api.vault().then(setVault).catch(failed)
+    api.passkeys().then(setPasskeys).catch(failed)
+    api.apiKeys().then(setKeys).catch(failed)
+    api.ssoIdentities().then(setIdentities).catch(failed)
   }
   useEffect(load, [])
 
@@ -140,8 +143,8 @@ export default function Settings() {
       }
     })
 
-  const linked = identities.some((i) => i.active)
-  const canRemovePasskey = linked || (signsIn && passkeys.length > 1)
+  const linked = identities?.some((i) => i.active) ?? false
+  const canRemovePasskey = linked || (signsIn && (passkeys?.length ?? 0) > 1)
 
   /** Whether it worked. If not, the reason is shown. */
   const attempt = async (fn: () => Promise<unknown>, ok?: string) => {
@@ -175,6 +178,16 @@ export default function Settings() {
           </div>,
           document.body,
         )}
+
+      {loadError && (
+        <LoadError
+          error={loadError}
+          onRetry={() => {
+            setLoadError(null)
+            load()
+          }}
+        />
+      )}
 
       <section className="card stack">
         <h2 className="row" style={{ gap: 10 }}>
@@ -223,7 +236,7 @@ export default function Settings() {
         <p className="subtle" style={{ marginBottom: 6 }}>
           Add a passkey on each device (or a security key) so you're never locked out.
         </p>
-        {passkeys.map((p) => (
+        {passkeys?.map((p) => (
           <div className="list-item" key={p.id}>
             <div className="grow">
               <div className="row wrap" style={{ gap: '4px 8px' }}>
@@ -274,7 +287,7 @@ export default function Settings() {
             <h2 className="row" style={{ gap: 10 }}>
               <ShieldCheck size={20} /> Encryption & unlocking
             </h2>
-            <button className="btn btn-soft btn-sm" onClick={() => attempt(api.lockVault).then(refresh)}>
+            <button className="btn btn-soft btn-sm" onClick={() => attempt(api.lockVault).then((ok) => (ok ? refresh() : undefined))}>
               <Lock size={15} /> Lock now
             </button>
           </div>
@@ -344,13 +357,13 @@ export default function Settings() {
         </section>
       )}
 
-      {(sso || identities.length > 0) && (
+      {(sso || !!identities?.length) && (
         <section className="card">
           <div className="card-head">
             <h2 className="row" style={{ gap: 10 }}>
               <LogIn size={20} /> Single sign-on
             </h2>
-            {sso && !linked && (
+            {sso && identities && !linked && (
               <button className="btn btn-soft btn-sm" onClick={() => attempt(() => startSso({ mode: 'link' }))}>
                 <Link2 size={15} /> Link single sign-on
               </button>
@@ -361,10 +374,10 @@ export default function Settings() {
               ? `Sign in with your ${sso.provider_name} account. Only an account linked here can sign in. Signing in never unlocks your diary by itself.`
               : 'Single sign-on is turned off on this server, so these links do nothing right now.'}
           </p>
-          {identities.length === 0 ? (
+          {identities?.length === 0 ? (
             <p className="subtle">Not linked yet.</p>
           ) : (
-            identities.map((i) => (
+            identities?.map((i) => (
               <div className="list-item" key={i.id}>
                 <div className="grow">
                   <div className="row wrap" style={{ gap: '4px 8px' }}>
@@ -411,10 +424,10 @@ export default function Settings() {
           far back, and whether it can also write. New keys always expire. The MCP address is <code>{window.location.origin}/mcp</code>; the
           same keys work with the REST API under <code>/api/entries</code> and <code>/api/summary</code>.
         </p>
-        {keys.length === 0 ? (
+        {keys?.length === 0 ? (
           <p className="subtle">No keys yet.</p>
         ) : (
-          keys.map((k) => (
+          keys?.map((k) => (
             <div className="list-item" key={k.id}>
               <div className="grow">
                 <div className="row wrap" style={{ gap: '4px 8px', marginBottom: 4 }}>
@@ -475,10 +488,7 @@ export default function Settings() {
           </a>
           <button
             className="btn btn-ghost"
-            onClick={async () => {
-              await api.logout()
-              await refresh()
-            }}
+            onClick={() => api.logout().then(refresh, (e) => flash('err', e instanceof Error ? e.message : String(e)))}
           >
             <LogOut size={17} /> Sign out
           </button>
@@ -597,11 +607,10 @@ export default function Settings() {
         <Modal onClose={() => setRenaming(null)}>
           <form
             className="stack"
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault()
               const n = new FormData(e.currentTarget).get('name') as string
-              attempt(() => api.renamePasskey(renaming.id, n), 'Renamed.')
-              setRenaming(null)
+              if (await attempt(() => api.renamePasskey(renaming.id, n), 'Renamed.')) setRenaming(null)
             }}
           >
             <h2>Rename passkey</h2>

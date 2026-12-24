@@ -163,6 +163,36 @@ async fn mcp_and_rest_calls_are_logged_without_content() {
 }
 
 #[tokio::test]
+async fn refused_values_are_not_quoted() {
+    let h = harness().await;
+    let s = user(&h).await;
+    let k = rw_key(&h, &s).await;
+    let id = newest_key_id(&h, &s).await;
+
+    let (err, v) = tool(&h, &k, "log_entry", json!({ "mood": "made-up secret" })).await;
+    assert!(err);
+    assert!(v.to_string().contains("'mood'"), "{v}");
+    let ev = json!({ "text": "a walk", "sentiment": "made-up secret" });
+    let (err, v) = tool(&h, &k, "add_event", ev).await;
+    assert!(err);
+    assert!(v.to_string().contains("'sentiment'"), "{v}");
+    let r = send_json(
+        &h,
+        "PATCH",
+        &format!("/api/entries/{}", days_ago(0)),
+        bearer(&k),
+        json!({ "sleep_hours": "made-up secret" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.to_string().contains("'sleep_hours'"), "{}", r.body);
+
+    let log = Value::Array(calls(&h, &s, &id).await).to_string();
+    assert!(log.contains("'mood'"), "{log}");
+    assert!(!log.contains("made-up secret"), "{log}");
+}
+
+#[tokio::test]
 async fn calls_while_locked_keep_no_details() {
     let h = harness().await;
     let s = user(&h).await;

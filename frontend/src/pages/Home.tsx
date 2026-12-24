@@ -69,7 +69,14 @@ export default function Home() {
 
   // After every change too, for the numbers below.
   useEffect(() => {
-    api.summary(addDays(t, -29), t, t).then(setSummary).catch(() => null)
+    let alive = true // A slow answer from before the last change must not land here.
+    api
+      .summary(addDays(t, -29), t, t)
+      .catch(() => null)
+      .then((s) => alive && setSummary(s))
+    return () => {
+      alive = false
+    }
   }, [t, recent])
 
   // Left open overnight, it should come back as today.
@@ -79,7 +86,7 @@ export default function Home() {
   }, [])
 
   if (!recent) {
-    if (error) return <LoadError error={error} onRetry={load} />
+    if (error) return <LoadError error={error} onRetry={() => (setError(null), load())} />
     return (
       <div className="center-screen" style={{ minHeight: '50vh' }}>
         <Spinner />
@@ -111,9 +118,9 @@ export default function Home() {
         <div className="card stat">
           <span className="label">Current streak</span>
           <span className="value">
-            {summary?.current_streak ?? 0} <span className="subtle">day{summary?.current_streak === 1 ? '' : 's'}</span>
+            {summary ? summary.current_streak : '—'} {summary && <span className="subtle">day{summary.current_streak === 1 ? '' : 's'}</span>}
           </span>
-          <span className="subtle">Longest: {summary?.longest_streak ?? 0} day{summary?.longest_streak === 1 ? '' : 's'}</span>
+          <span className="subtle">{summary ? `Longest: ${summary.longest_streak} day${summary.longest_streak === 1 ? '' : 's'}` : ''}</span>
         </div>
         <div className="card stat">
           <span className="label">30-day average mood</span>

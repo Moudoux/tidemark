@@ -117,7 +117,14 @@ impl Cipher {
         aad: &str,
         sealed: &[u8],
     ) -> Result<T> {
-        Ok(serde_json::from_slice(&self.decrypt(aad, sealed)?)?)
+        // Serde's own message quotes the value it stumbled on, and errors get logged.
+        serde_json::from_slice(&self.decrypt(aad, sealed)?).map_err(|e| {
+            anyhow::anyhow!(
+                "decrypted, but not in a shape this version reads ({:?} error at column {})",
+                e.classify(),
+                e.column()
+            )
+        })
     }
 }
 
