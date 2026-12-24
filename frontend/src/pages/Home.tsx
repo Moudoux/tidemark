@@ -1,7 +1,7 @@
 import { ArrowRight } from 'lucide-react'
-import { useEffect, useReducer, useState } from 'react'
+import { useCallback, useEffect, useReducer, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { Spinner } from '../components/Controls'
+import { LoadError, Spinner } from '../components/Controls'
 import { DayPanel } from '../components/DayPanel'
 import { MoodFace } from '../components/MoodFace'
 import { ActivityIcon } from '../components/ActivityIcon'
@@ -52,11 +52,20 @@ export default function Home() {
   const [, refresh] = useReducer((n: number) => n + 1, 0)
   const [recent, setRecent] = useState<Entry[] | null>(null)
   const [summary, setSummary] = useState<Summary | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    const from = addDays(t, -29)
-    api.entries(from, t).then(setRecent).catch(() => setRecent([]))
-  }, [t])
+  const load = useCallback(
+    () =>
+      api.entries(addDays(t, -29), t).then(
+        (e) => {
+          setRecent(e)
+          setError(null)
+        },
+        (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+      ),
+    [t],
+  )
+  useEffect(() => void load(), [load])
 
   // After every change too, for the numbers below.
   useEffect(() => {
@@ -70,6 +79,7 @@ export default function Home() {
   }, [])
 
   if (!recent) {
+    if (error) return <LoadError error={error} onRetry={load} />
     return (
       <div className="center-screen" style={{ minHeight: '50vh' }}>
         <Spinner />
@@ -82,7 +92,7 @@ export default function Home() {
   const name = user?.display_name?.split(' ')[0]
 
   return (
-    <div className="stack rise" style={{ gap: 20 }}>
+    <div className="stack rise">
       <section className="hero">
         <div className="eyebrow">{fmtLong(t)}</div>
         <h1>
@@ -97,21 +107,23 @@ export default function Home() {
         onChange={(d, e) => setRecent((r) => [...(r ?? []).filter((x) => x.date !== d), ...(e ? [e] : [])].sort((a, b) => a.date.localeCompare(b.date)))}
       />
 
-      <div className="grid grid-3">
+      <div className="grid grid-3 home-stats">
         <div className="card stat">
           <span className="label">Current streak</span>
           <span className="value">
             {summary?.current_streak ?? 0} <span className="subtle">day{summary?.current_streak === 1 ? '' : 's'}</span>
           </span>
-          <span className="subtle">Longest: {summary?.longest_streak ?? 0}</span>
+          <span className="subtle">Longest: {summary?.longest_streak ?? 0} day{summary?.longest_streak === 1 ? '' : 's'}</span>
         </div>
         <div className="card stat">
           <span className="label">30-day average mood</span>
           {summary?.averages.mood != null ? (
             <div className="row">
               <MoodFace mood={summary.averages.mood} size={28} />
-              <span className="value">{summary.averages.mood.toFixed(1)}</span>
-              <span className="subtle">/ 5</span>
+              <span className="value">
+                {summary.averages.mood.toFixed(1)}
+                <span className="subtle"> / 5</span>
+              </span>
             </div>
           ) : (
             <span className="value">—</span>
@@ -127,7 +139,7 @@ export default function Home() {
       <section className="card">
         <div className="card-head">
           <h2>This week</h2>
-          <Link to="/insights" className="row subtle" style={{ gap: 4 }}>
+          <Link to="/insights" className="row subtle head-link">
             Insights <ArrowRight size={15} />
           </Link>
         </div>
@@ -156,7 +168,7 @@ export default function Home() {
       <section className="card">
         <div className="card-head">
           <h2>Recent days</h2>
-          <Link to="/journal" className="row subtle" style={{ gap: 4 }}>
+          <Link to="/journal" className="row subtle head-link">
             All entries <ArrowRight size={15} />
           </Link>
         </div>

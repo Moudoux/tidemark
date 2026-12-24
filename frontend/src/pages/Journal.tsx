@@ -1,7 +1,7 @@
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Spinner } from '../components/Controls'
+import { LoadError, Spinner } from '../components/Controls'
 import { api, type Entry } from '../lib/api'
 import { addMonths, eachDay, endOfMonth, fmt, fromISO, startOfMonth, today } from '../lib/dates'
 import { dayMood } from '../lib/moods'
@@ -24,13 +24,15 @@ export function MonthPixels({ month, entries, onPick }: { month: string; entries
       {days.map((d) => {
         const e = entries.get(d)
         const future = d > t
+        const name = `${fmt(d, { weekday: 'long', month: 'long', day: 'numeric' })}${e ? `: ${dayMood(e.mood).label}` : ''}`
         return (
           <button
             key={d}
-            className={`pixel ${e ? 'filled' : ''} ${future ? 'future' : ''} ${d === t ? 'today' : ''}`}
+            className={`pixel ${e ? (e.mood == null ? 'filled no-mood' : 'filled') : ''} ${future ? 'future' : ''} ${d === t ? 'today' : ''}`}
             style={e ? { background: dayMood(e.mood).hex } : undefined}
             disabled={future}
-            title={`${fmt(d, { weekday: 'long', month: 'long', day: 'numeric' })}${e ? ` — ${dayMood(e.mood).label}` : ''}`}
+            title={name}
+            aria-label={name}
             onClick={() => onPick(d)}
           >
             {fromISO(d).getDate()}
@@ -46,11 +48,21 @@ export default function Journal() {
   const [month, setMonth] = useState(startOfMonth(today()))
   const [entries, setEntries] = useState<Entry[] | null>(null)
   const [query, setQuery] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
+    let alive = true // Leafing quickly, a slow answer for another month must not land here.
     setEntries(null)
-    api.entries(month, endOfMonth(month)).then(setEntries).catch(() => setEntries([]))
-  }, [month])
+    setError(null)
+    api
+      .entries(month, endOfMonth(month))
+      .then((e) => alive && setEntries(e))
+      .catch((e) => alive && setError(e instanceof Error ? e.message : String(e)))
+    return () => {
+      alive = false
+    }
+  }, [month, attempt])
 
   const map = useMemo(() => new Map((entries ?? []).map((e) => [e.date, e])), [entries])
   const filtered = useMemo(() => {
@@ -84,33 +96,37 @@ export default function Journal() {
         </div>
       </div>
 
-      <div className="grid" style={{ gridTemplateColumns: 'minmax(0, 360px) minmax(0, 1fr)', alignItems: 'start' }} data-journal-grid>
-        <div className="card">
-          <MonthPixels month={month} entries={map} onPick={(d) => navigate(`/day/${d}`)} />
-          <p className="subtle" style={{ marginTop: 14 }}>
-            {entries ? `${entries.length} day${entries.length === 1 ? '' : 's'} with something noted` : ''}
-          </p>
-        </div>
-        <div className="card">
-          <div className="row" style={{ marginBottom: 12, position: 'relative' }}>
-            <Search size={17} style={{ position: 'absolute', left: 14, color: 'var(--text-3)' }} />
-            <input className="input" style={{ paddingLeft: 40 }} placeholder="Search this month…" value={query} onChange={(e) => setQuery(e.target.value)} />
+      {error ? (
+        <LoadError error={error} onRetry={() => setAttempt((n) => n + 1)} />
+      ) : (
+        <div className="grid" style={{ gridTemplateColumns: 'minmax(0, 360px) minmax(0, 1fr)', alignItems: 'start' }} data-journal-grid>
+          <div className="card">
+            <MonthPixels month={month} entries={map} onPick={(d) => navigate(`/day/${d}`)} />
+            <p className="subtle" style={{ marginTop: 14 }}>
+              {entries ? `${entries.length} day${entries.length === 1 ? '' : 's'} with something noted` : 'Loading…'}
+            </p>
           </div>
-          {!entries ? (
-            <div className="empty">
-              <Spinner />
+          <div className="card">
+            <div className="row" style={{ marginBottom: 12, position: 'relative' }}>
+              <Search size={17} style={{ position: 'absolute', left: 14, color: 'var(--text-3)' }} />
+              <input className="input" style={{ paddingLeft: 40 }} type="search" placeholder="Search this month…" aria-label="Search this month" value={query} onChange={(e) => setQuery(e.target.value)} />
             </div>
-          ) : filtered.length === 0 ? (
-            <div className="empty">{query ? 'Nothing matches that search.' : 'No entries this month yet.'}</div>
-          ) : (
-            <div className="stack" style={{ gap: 2 }}>
-              {filtered.map((e) => (
-                <EntryRow key={e.date} e={e} />
-              ))}
-            </div>
-          )}
+            {!entries ? (
+              <div className="empty">
+                <Spinner />
+              </div>
+            ) : filtered.length === 0 ? (
+              <div className="empty">{query ? 'Nothing matches that search.' : 'No entries this month yet.'}</div>
+            ) : (
+              <div className="stack" style={{ gap: 2 }}>
+                {filtered.map((e) => (
+                  <EntryRow key={e.date} e={e} />
+                ))}
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   )
 }

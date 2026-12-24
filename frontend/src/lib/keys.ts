@@ -1,9 +1,9 @@
 import type { KeyField, KeyPermissions } from './api'
 
 export const FIELD_LABELS: Record<KeyField, string> = {
-  scales: 'Scales',
+  scales: '1–10 scales',
   sleep: 'Sleep',
-  emotions: 'Emotions',
+  emotions: 'Feelings',
   activities: 'Activities',
   highlight: 'Events',
   gratitude: 'Gratitude',

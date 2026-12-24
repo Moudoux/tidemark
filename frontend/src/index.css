@@ -17,7 +17,7 @@
   --border-strong: #d4d4d8;
   --text: #18181b;
   --text-2: #52525b;
-  --text-3: #8b8b94;
+  --text-3: #6c6c75;
   --primary: #18181b;
   --primary-hover: #2e2e33;
   --primary-ink: #ffffff;
@@ -27,6 +27,8 @@
   --accent-ink: #ffffff;
   --danger: #c93c3c;
   --danger-soft: #fcefef;
+  --danger-ink: #ffffff;
+  --success: #1f7d5f;
   --shadow: 0 1px 2px rgba(16, 16, 20, 0.04);
   --shadow-lg: 0 1px 3px rgba(16, 16, 20, 0.06), 0 12px 32px rgba(16, 16, 20, 0.1);
 
@@ -61,7 +63,7 @@
     --border-strong: #35353a;
     --text: #ededef;
     --text-2: #a1a1aa;
-    --text-3: #6e6e78;
+    --text-3: #8e8e98;
     --primary: #ededef;
     --primary-hover: #d4d4d8;
     --primary-ink: #0e0e10;
@@ -71,6 +73,8 @@
     --accent-ink: #0e0e10;
     --danger: #ec7a74;
     --danger-soft: #2a1818;
+    --danger-ink: #0e0e10;
+    --success: #4fbf98;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
     --shadow-lg: 0 1px 3px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.5);
     --mood-empty: #222226;
@@ -93,7 +97,7 @@
   --border-strong: #35353a;
   --text: #ededef;
   --text-2: #a1a1aa;
-  --text-3: #6e6e78;
+  --text-3: #8e8e98;
   --primary: #ededef;
   --primary-hover: #d4d4d8;
   --primary-ink: #0e0e10;
@@ -103,6 +107,8 @@
   --accent-ink: #0e0e10;
   --danger: #ec7a74;
   --danger-soft: #2a1818;
+  --danger-ink: #0e0e10;
+  --success: #4fbf98;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
   --shadow-lg: 0 1px 3px rgba(0, 0, 0, 0.4), 0 16px 40px rgba(0, 0, 0, 0.5);
   --mood-empty: #222226;
@@ -138,6 +144,8 @@ body {
   -moz-osx-font-smoothing: grayscale;
   -webkit-tap-highlight-color: transparent;
   min-height: 100dvh;
+  /* A pasted link or a very long word must never make a page wider than the phone. */
+  overflow-wrap: break-word;
 }
 
 h1,
@@ -153,6 +161,7 @@ h3 {
 h1 {
   font-size: clamp(1.6rem, 3.4vw, 2rem);
   letter-spacing: -0.03em;
+  text-wrap: balance;
 }
 h2 {
   font-size: 1rem;
@@ -164,6 +173,11 @@ h3 {
 
 p {
   margin: 0;
+}
+
+/* Icons keep their size when the text next to them needs the room. */
+svg {
+  flex-shrink: 0;
 }
 
 a {
@@ -276,7 +290,8 @@ select {
   }
   .main {
     margin-left: 0;
-    padding: max(24px, env(safe-area-inset-top)) 16px calc(var(--tabbar) + 28px + env(safe-area-inset-bottom));
+    padding: max(24px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+      calc(var(--tabbar) + 28px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   }
   .tabbar {
     display: grid;
@@ -287,8 +302,8 @@ select {
     right: 0;
     bottom: 0;
     height: calc(var(--tabbar) + env(safe-area-inset-bottom));
-    padding: 0 8px env(safe-area-inset-bottom);
-    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    padding: 0 max(8px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(8px, env(safe-area-inset-left));
+    background: color-mix(in srgb, var(--bg) 94%, transparent);
     backdrop-filter: saturate(180%) blur(16px);
     -webkit-backdrop-filter: saturate(180%) blur(16px);
     border-top: 1px solid var(--border);
@@ -298,8 +313,10 @@ select {
     display: flex;
     flex-direction: column;
     align-items: center;
+    justify-content: center;
     gap: 3px;
-    font-size: 0.68rem;
+    height: var(--tabbar);
+    font-size: 0.75rem;
     font-weight: 500;
     color: var(--text-3);
   }
@@ -330,7 +347,7 @@ select {
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
-  margin-bottom: 28px;
+  margin-bottom: 8px;
 }
 
 .eyebrow {
@@ -351,6 +368,14 @@ select {
 
 a.subtle:hover {
   color: var(--text);
+}
+
+/* A link in a card's head: easy to tap without making the head taller. */
+.row.head-link {
+  gap: 4px;
+  padding: 8px;
+  margin: -8px;
+  white-space: nowrap;
 }
 
 .card {
@@ -391,6 +416,16 @@ a.subtle:hover {
   }
   .grid-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Two numbers side by side, and the text below them over the full width. */
+@media (max-width: 1100px) {
+  .grid.home-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .home-stats > :last-child {
+    grid-column: 1 / -1;
   }
 }
 
@@ -476,7 +511,7 @@ a.subtle:hover {
 
 .btn-danger {
   background: var(--danger);
-  color: #fff;
+  color: var(--danger-ink);
 }
 
 .btn-danger:hover:not(:disabled) {
@@ -532,6 +567,8 @@ a.subtle:hover {
   background: var(--surface);
   border-radius: 9px;
   padding: 10px 12px;
+  font-weight: 400;
+  font-size: 15px;
   outline: none;
   transition: border-color 0.12s, box-shadow 0.12s;
 }
@@ -558,12 +595,20 @@ a.subtle:hover {
   line-height: 1.65;
 }
 
+/* iOS zooms the page into any field with text smaller than 16px. */
+@media (max-width: 860px), (pointer: coarse) {
+  .input,
+  .textarea {
+    font-size: 16px;
+  }
+}
+
 label.field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  font-weight: 500;
-  font-size: 0.875rem;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 0.9rem;
 }
 
 /* A labelled group of controls that isn't a single input (segmented, chips). */
@@ -616,7 +661,17 @@ div.field > * {
 /* Five options ("All" … "A year") still fit one row in a phone-width dialog. */
 @media (max-width: 480px) {
   .segmented button {
-    padding: 5px 9px;
+    padding: 7px 9px;
+  }
+}
+
+@media (max-width: 359px) {
+  .segmented {
+    gap: 0;
+  }
+  .segmented button {
+    padding: 7px 5px;
+    font-size: 0.78rem;
   }
 }
 
@@ -718,6 +773,42 @@ div.field > * {
   color: var(--danger);
   font-weight: 500;
   font-size: 0.875rem;
+}
+
+/* What just happened, wherever the page is scrolled to and above any dialog. */
+.toast {
+  position: fixed;
+  z-index: 300;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: max-content;
+  max-width: min(480px, calc(100vw - 32px));
+  box-shadow: var(--shadow-lg);
+  animation: fade 0.15s ease both;
+}
+
+.toast button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin: -6px -8px -6px 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+@media (max-width: 860px) {
+  .toast {
+    bottom: calc(var(--tabbar) + 12px + env(safe-area-inset-bottom));
+  }
 }
 
 .alert.info {
@@ -861,6 +952,15 @@ div.field > * {
   font-variant-numeric: tabular-nums;
 }
 
+.stat .value {
+  white-space: nowrap;
+}
+
+.stat .value .subtle {
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
 .stat .label {
   font-size: 0.8rem;
   font-weight: 500;
@@ -904,6 +1004,7 @@ div.field > * {
 }
 
 .affirmation {
+  overflow-wrap: anywhere;
   font-size: 0.98rem;
   line-height: 1.55;
   color: var(--text);
@@ -1060,6 +1161,10 @@ input[type='range'].range.unset::-moz-range-thumb {
   gap: 8px;
 }
 
+.field > .sentiment {
+  width: 100%;
+}
+
 .sentiment button {
   display: inline-flex;
   align-items: center;
@@ -1114,9 +1219,23 @@ input[type='range'].range.unset::-moz-range-thumb {
   margin-left: auto;
 }
 
+/* An empty time field shows nothing at all on iOS, so it always has its label. */
+.time-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 4px;
+  font-weight: 500;
+  font-size: 0.875rem;
+  color: var(--text-2);
+}
+
 .time-input {
   width: auto;
-  padding: 6px 10px;
+  min-width: 96px;
+  height: 34px;
+  padding: 0 10px;
+  color: var(--text);
 }
 
 .events {
@@ -1148,6 +1267,29 @@ input[type='range'].range.unset::-moz-range-thumb {
   font-variant-numeric: tabular-nums;
 }
 
+/* Keep the text in one column when only some of the list has a time. */
+@media (min-width: 561px) {
+  .events:has(> .event > time) > .event:has(> .event-body):not(:has(> time)) {
+    padding-left: 76px;
+  }
+}
+
+/* On a phone the text gets the full width, below the time and the buttons. */
+@media (max-width: 560px) {
+  .event:has(> time) {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: 6px 12px;
+  }
+  .event:has(> time) > .event-body {
+    grid-area: 2 / 1 / 3 / 3;
+  }
+  .event:has(> time) > .row {
+    grid-area: 1 / 2 / 2 / 3;
+  }
+}
+
 .event-body {
   flex: 1;
   min-width: 0;
@@ -1177,10 +1319,42 @@ input[type='range'].range.unset::-moz-range-thumb {
   gap: 6px;
 }
 
+/* The whole card opens it, not just the line of text. */
 .day-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: -20px;
+  padding: 16px 20px;
+  border-radius: var(--radius);
+  list-style: none;
   cursor: pointer;
   font-weight: 500;
   color: var(--text-2);
+}
+
+.day-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.day-details > summary > svg {
+  transition: transform 0.12s;
+}
+
+.day-details[open] > summary > svg {
+  transform: rotate(180deg);
+}
+
+.day-details > summary + * {
+  margin-top: 28px;
+}
+
+/* A long note is only there to be recognised, not read in full. */
+.clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* ---------- insights ---------- */
@@ -1205,10 +1379,11 @@ input[type='range'].range.unset::-moz-range-thumb {
   background: var(--mood-empty);
   display: grid;
   place-items: center;
+  padding: 0;
   font-size: 0.75rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: var(--text-3);
+  color: var(--text-2);
   cursor: pointer;
   border: 0;
   transition: opacity 0.12s, box-shadow 0.12s;
@@ -1219,7 +1394,11 @@ input[type='range'].range.unset::-moz-range-thumb {
 }
 
 .pixel.filled {
-  color: rgba(0, 0, 0, 0.6);
+  color: rgba(0, 0, 0, 0.72);
+}
+
+.pixel.no-mood {
+  color: var(--text);
 }
 
 .pixel.blank {
@@ -1240,9 +1419,15 @@ input[type='range'].range.unset::-moz-range-thumb {
   display: grid;
   grid-template-columns: 34px repeat(31, minmax(0, 1fr));
   gap: 3px;
+  white-space: nowrap;
   font-size: 0.65rem;
   color: var(--text-3);
   font-weight: 500;
+}
+
+.year-grid .day {
+  display: flex;
+  justify-content: center;
 }
 
 .year-grid .cell {
@@ -1255,9 +1440,28 @@ input[type='range'].range.unset::-moz-range-thumb {
   background: transparent;
 }
 
+/* On a phone the year runs downwards, so a day is big enough to see and tap. */
+@media (max-width: 560px) {
+  .year-grid {
+    grid-auto-flow: column;
+    grid-template-columns: 16px repeat(12, minmax(0, 1fr));
+    grid-template-rows: auto repeat(31, 13px);
+    align-items: center;
+  }
+  .year-grid .cell {
+    aspect-ratio: auto;
+    height: 100%;
+  }
+  .year-grid .month {
+    font-size: clamp(0.55rem, 2.8vw, 0.65rem);
+    letter-spacing: -0.02em;
+    text-align: center;
+  }
+}
+
 .bar-row {
   display: grid;
-  grid-template-columns: 110px 1fr auto;
+  grid-template-columns: 124px 1fr auto;
   align-items: center;
   gap: 12px;
   font-size: 0.875rem;
@@ -1284,7 +1488,7 @@ input[type='range'].range.unset::-moz-range-thumb {
 }
 
 .delta.up {
-  color: #2f9e7a;
+  color: var(--success);
 }
 
 .delta.down {
@@ -1332,6 +1536,7 @@ input[type='range'].range.unset::-moz-range-thumb {
 
 .journal-text {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-size: 1rem;
   line-height: 1.75;
 }
@@ -1375,8 +1580,11 @@ input[type='range'].range.unset::-moz-range-thumb {
   width: 100%;
   max-width: 400px;
   text-align: center;
-  padding: clamp(28px, 6vw, 40px);
   box-shadow: var(--shadow-lg);
+}
+
+.card.auth-card {
+  padding: clamp(28px, 6vw, 40px) clamp(20px, 6vw, 40px);
 }
 
 .auth-logo {
@@ -1457,9 +1665,35 @@ input[type='range'].range.unset::-moz-range-thumb {
   border-bottom: 0;
 }
 
+.card > .list-item:last-child {
+  padding-bottom: 0;
+}
+
 .list-item .grow {
   flex: 1;
   min-width: 0;
+}
+
+.list-item .actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* On a phone the buttons go below the text instead of squeezing it. */
+@media (max-width: 560px) {
+  .list-item {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px 12px;
+  }
+  .list-item > svg {
+    margin-top: 2px;
+  }
+  .list-item .actions {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
 }
 
 .code {
@@ -1481,7 +1715,9 @@ input[type='range'].range.unset::-moz-range-thumb {
 
 .secret-box .code {
   flex: 1;
-  white-space: nowrap;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .modal-backdrop {
@@ -1545,7 +1781,6 @@ input[type='range'].range.unset::-moz-range-thumb {
   }
   .week-day {
     padding: 8px 0;
-    font-size: 0.7rem;
   }
   .week-day .slot,
   .week-day svg {
@@ -1555,8 +1790,15 @@ input[type='range'].range.unset::-moz-range-thumb {
   .card {
     padding: 16px;
   }
+  .day-details > summary {
+    margin: -16px;
+    padding: 16px;
+  }
+  .day-details > summary + * {
+    margin-top: 24px;
+  }
   .bar-row {
-    grid-template-columns: 92px 1fr auto;
+    grid-template-columns: 112px 1fr auto;
     gap: 8px;
   }
 }
@@ -1637,8 +1879,15 @@ input[type='range'].range.unset::-moz-range-thumb {
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   border: 1px solid var(--border);
-  user-select: all;
   overflow-wrap: anywhere;
+}
+
+/* Four groups to a line, so it's easy to copy down by hand. */
+.recovery-code span {
+  display: block;
+  max-width: 22.5ch;
+  margin: 0 auto;
+  user-select: all;
 }
 
 .check-row {
@@ -1660,7 +1909,7 @@ input[type='range'].range.unset::-moz-range-thumb {
 .link-btn {
   background: none;
   border: 0;
-  padding: 0;
+  padding: 6px 0;
   font: inherit;
   font-size: 0.88rem;
   color: var(--text-2);

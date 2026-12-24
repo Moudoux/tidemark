@@ -9,7 +9,7 @@ A private, gentle diary of what happens and how it feels. Write a sentence when 
 - **Your own key**: every user's entries are sealed with their own key, which only their passkey (via the WebAuthn PRF extension), a passphrase or a recovery code can unlock. A stolen disk or backup is unreadable, and a copy of the database alone can't even be attacked by guessing passphrases. After a restart, each user unlocks once and it stays unlocked until the next restart.
 - **AI-ready**: an MCP server and REST API with scoped API keys let an assistant like Claude analyse your entries and support you.
 - **SQLite by default, Postgres optional**: one small static binary, and a multi-arch (amd64/arm64) Docker image.
-- Responsive on phone and desktop, with light and dark themes.
+- Responsive on phone and desktop, with light and dark themes that follow the device or your choice in Settings.
 
 ## Quick start (Docker)
 
@@ -122,7 +122,7 @@ The link is valid for 15 minutes and works once. The command only runs in a term
 In **Settings → AI companions**, create an API key. The key is shown once. Each key has its own limits, which you can change later:
 
 - **Access**: **read only** (the default) or **read & write**, which also lets the assistant log entries when you ask it to.
-- **What it can see**: leave out any of scales, sleep, emotions, activities, events, gratitude and journal. Your mood is always included. Leaving out *events* also hides old highlights and whether things were good or bad; leaving out *emotions* hides "I feel…" notes and the feelings on everything else; leaving out *journal* hides journal notes and text written with a feeling. A left-out field looks empty to the key, and the key can't change it: setting it is refused, and replacing an entry keeps what's stored there. A key that can't see every field can't delete entries or events.
+- **What it can see**: leave out any of 1–10 scales, sleep, feelings, activities, events, gratitude and journal. Your mood is always included. Leaving out *events* also hides old highlights and whether things were good or bad; leaving out *feelings* hides "I feel…" notes and the feelings on everything else; leaving out *journal* hides journal notes and text written with a feeling. A left-out field looks empty to the key, and the key can't change it: setting it is refused, and replacing an entry keeps what's stored there. A key that can't see every field can't delete entries or events.
 - **How far back**: everything, or only the last 7, 30, 90 or 365 days, counted from the server's today. Older days look as if nothing was logged, and the key can't change them.
 - **Expiry**: every new key expires, between an hour and a year out, and can't be extended. Expired keys stop working at once and are deleted 30 days later. Keys made before this existed keep their access and don't expire.
 

@@ -1,38 +1,59 @@
-import { useEffect, useState } from 'react'
+import { useSyncExternalStore } from 'react'
 
-type Theme = 'light' | 'dark'
+export type Theme = 'light' | 'dark'
+/** What was chosen; `system` follows the device. */
+export type ThemeChoice = Theme | 'system'
 
 const KEY = 'tidemark-theme'
+const device = window.matchMedia('(prefers-color-scheme: dark)')
 
-const system = (): Theme => (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-
-const stored = (): Theme | null => {
+const stored = (): ThemeChoice => {
   try {
     const v = localStorage.getItem(KEY)
-    return v === 'light' || v === 'dark' ? v : null
+    return v === 'light' || v === 'dark' ? v : 'system'
   } catch {
-    return null
+    return 'system'
   }
 }
 
-export function applyStoredTheme() {
-  const t = stored()
-  if (t) document.documentElement.dataset.theme = t
+let choice = stored()
+const listeners = new Set<() => void>()
+const themeNow = (): Theme => (choice === 'system' ? (device.matches ? 'dark' : 'light') : choice)
+
+function apply() {
+  if (choice === 'system') delete document.documentElement.dataset.theme
+  else document.documentElement.dataset.theme = choice
+  // The phone's status bar takes the page's colour, not the device's.
+  const colour = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()
+  document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]').forEach((m) => (m.content = colour))
+  listeners.forEach((l) => l())
+}
+
+/** Once at startup, when the stylesheet is there. */
+export function startTheme() {
+  apply()
+  device.addEventListener('change', apply)
+}
+
+export function setTheme(next: ThemeChoice) {
+  choice = next
+  try {
+    if (next === 'system') localStorage.removeItem(KEY)
+    else localStorage.setItem(KEY, next)
+  } catch {
+    /* private mode */
+  }
+  apply()
+}
+
+const subscribe = (l: () => void) => {
+  listeners.add(l)
+  return () => void listeners.delete(l)
 }
 
 export function useTheme() {
-  const [theme, setTheme] = useState<Theme>(() => stored() ?? system())
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme
-  }, [theme])
-  const toggle = () => {
-    const next = theme === 'dark' ? 'light' : 'dark'
-    setTheme(next)
-    try {
-      localStorage.setItem(KEY, next)
-    } catch {
-      /* private mode */
-    }
+  return {
+    choice: useSyncExternalStore(subscribe, () => choice),
+    theme: useSyncExternalStore(subscribe, themeNow),
   }
-  return { theme, toggle }
 }
