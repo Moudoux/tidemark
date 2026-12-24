@@ -1,5 +1,5 @@
-import { Plus, X } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { Check, Copy, Plus, X } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { cap } from '../lib/moods'
 
@@ -82,7 +82,7 @@ export function ChipPicker({
     <div className="stack" style={{ gap: 14 }}>
       <div className="chips">
         {[...options, ...extra].map((o) => (
-          <button key={o} type="button" className={`chip ${selected.includes(o) ? 'on' : ''}`} onClick={() => toggle(o)}>
+          <button key={o} type="button" aria-pressed={selected.includes(o)} className={`chip ${selected.includes(o) ? 'on' : ''}`} onClick={() => toggle(o)}>
             {render ? render(o) : cap(o)}
           </button>
         ))}
@@ -92,6 +92,8 @@ export function ChipPicker({
           <input
             className="input"
             placeholder="Add your own…"
+            aria-label="Add your own"
+            enterKeyHint="done"
             value={custom}
             maxLength={40}
             onChange={(e) => setCustom(e.target.value)}
@@ -136,13 +138,72 @@ export function Segmented<T extends string>({
  * ancestor's transform (the `.rise` entrance animation) would make it the
  * containing block, and the backdrop would cover only that page. */
 export function Modal({ children, onClose }: { children: ReactNode; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null)
+  // Only a press that starts outside closes it, not selecting text and letting go there.
+  const pressedOutside = useRef(false)
+  const close = useRef(onClose)
+  useEffect(() => {
+    close.current = onClose
+  })
+  useEffect(() => {
+    const opener = document.activeElement
+    if (!box.current?.contains(opener)) box.current?.focus()
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close.current()
+    document.addEventListener('keydown', onKey)
+    // The page behind stays where it is.
+    const { overflow } = document.body.style
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.body.style.overflow = overflow
+    }
+  }, [])
   return createPortal(
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="card modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+    <div
+      className="modal-backdrop"
+      onPointerDown={(e) => (pressedOutside.current = e.target === e.currentTarget)}
+      onClick={(e) => e.target === e.currentTarget && pressedOutside.current && onClose()}
+    >
+      <div ref={box} className="card modal" role="dialog" aria-modal="true" tabIndex={-1}>
         {children}
       </div>
     </div>,
     document.body,
+  )
+}
+
+/** "Something couldn't be loaded", with a way to try again. */
+export function LoadError({ error, onRetry }: { error: string; onRetry: () => void }) {
+  return (
+    <div className="card empty" role="alert">
+      <h2 style={{ color: 'var(--text)' }}>Couldn't load this</h2>
+      <p style={{ margin: '10px 0 18px' }}>{error}</p>
+      <button className="btn btn-primary" onClick={onRetry}>
+        Try again
+      </button>
+    </div>
+  )
+}
+
+export function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+  const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle')
+  return (
+    <button
+      type="button"
+      className="btn btn-soft btn-sm"
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text)
+          setState('done')
+        } catch {
+          // Not allowed, or no clipboard here (plain http).
+          setState('failed')
+        }
+        setTimeout(() => setState('idle'), 2000)
+      }}
+    >
+      {state === 'done' ? <Check size={15} /> : <Copy size={15} />} {state === 'done' ? 'Copied' : state === 'failed' ? 'Select it to copy' : label}
+    </button>
   )
 }
 

@@ -1,8 +1,6 @@
 import {
   Activity,
   Bot,
-  Check,
-  Copy,
   Download,
   Fingerprint,
   KeyRound,
@@ -14,37 +12,33 @@ import {
   Pencil,
   Plus,
   ShieldCheck,
+  SunMoon,
   Trash2,
   User as UserIcon,
+  X,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
-import { Modal, Segmented } from '../components/Controls'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { CopyButton, Modal, Segmented } from '../components/Controls'
 import { KeyActivity } from '../components/KeyActivity'
 import { KeyForm } from '../components/KeyForm'
 import { api, type ApiKey, type Passkey, type SsoIdentity, type VaultInfo } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { describeKey } from '../lib/keys'
+import { setTheme, useTheme } from '../lib/theme'
 import { startSso, takeSsoNotice } from '../lib/sso'
 import { UnlockPasskeyError, addUnlockPasskey, vaultWithPasskey } from '../lib/webauthn'
 import { PassphraseForm, RecoveryCode } from './Vault'
 
-const when = (t: number | null) =>
-  t ? new Date(t * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : 'never'
+const when = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+const used = (t: number | null) => (t ? `last used ${when(t)}` : 'never used')
 
-function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
-  const [done, setDone] = useState(false)
-  return (
-    <button
-      className="btn btn-soft btn-sm"
-      onClick={async () => {
-        await navigator.clipboard.writeText(text)
-        setDone(true)
-        setTimeout(() => setDone(false), 1500)
-      }}
-    >
-      {done ? <Check size={15} /> : <Copy size={15} />} {done ? 'Copied' : label}
-    </button>
-  )
+/** Something to confirm first, in a dialog. */
+interface Question {
+  title: string
+  body?: string
+  action: string
+  run: () => void
 }
 
 function McpSnippets({ apiKey }: { apiKey: string }) {
@@ -105,6 +99,10 @@ export default function Settings() {
   const [savingPassphrase, setSavingPassphrase] = useState(false)
   const [recoveryCode, setRecoveryCode] = useState<string | null>(null)
 
+  const [question, setQuestion] = useState<Question | null>(null)
+  const hide = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const { choice } = useTheme()
+
   const load = () => {
     api.vault().then(setVault).catch(() => null)
     api.passkeys().then(setPasskeys).catch(() => null)
@@ -115,9 +113,10 @@ export default function Settings() {
 
   const flash = (kind: 'ok' | 'err', text: string) => {
     setMsg({ kind, text })
-    setTimeout(() => setMsg(null), 4000)
+    // Good news goes by itself, after time to read it; a problem stays until it's closed.
+    clearTimeout(hide.current)
+    if (kind === 'ok') hide.current = setTimeout(() => setMsg(null), Math.max(4000, text.length * 70))
   }
-
 
   const unlocksWith = (id: string) => vault?.passkeys.some((p) => p.id === id && p.unlocks) ?? false
   const hasPassphrase = vault?.unlockers.some((u) => u.kind === 'passphrase') ?? false
@@ -144,18 +143,21 @@ export default function Settings() {
   const linked = identities.some((i) => i.active)
   const canRemovePasskey = linked || (signsIn && passkeys.length > 1)
 
+  /** Whether it worked. If not, the reason is shown. */
   const attempt = async (fn: () => Promise<unknown>, ok?: string) => {
     try {
       await fn()
       if (ok) flash('ok', ok)
       load()
+      return true
     } catch (e) {
       flash('err', e instanceof Error ? e.message : String(e))
+      return false
     }
   }
 
   return (
-    <div className="stack rise" style={{ gap: 20 }}>
+    <div className="stack rise">
       <div className="page-head">
         <div>
           <div className="eyebrow">Settings</div>
@@ -163,24 +165,50 @@ export default function Settings() {
         </div>
       </div>
 
-      {msg && <div className={`alert ${msg.kind === 'ok' ? 'info' : ''}`}>{msg.text}</div>}
+      {msg &&
+        createPortal(
+          <div className={`alert toast ${msg.kind === 'ok' ? 'info' : ''}`} role={msg.kind === 'ok' ? 'status' : 'alert'}>
+            <span>{msg.text}</span>
+            <button onClick={() => setMsg(null)} aria-label="Close">
+              <X size={16} />
+            </button>
+          </div>,
+          document.body,
+        )}
 
       <section className="card stack">
         <h2 className="row" style={{ gap: 10 }}>
           <UserIcon size={20} /> Profile
         </h2>
         <form
-          className="row wrap"
+          className="row"
           onSubmit={(e) => {
             e.preventDefault()
             attempt(async () => setUser(await api.updateProfile(name)), 'Saved.')
           }}
         >
-          <input className="input" style={{ flex: 1, minWidth: 200 }} value={name} onChange={(e) => setName(e.target.value)} maxLength={64} aria-label="Display name" />
+          <input className="input" style={{ flex: 1, minWidth: 0 }} value={name} onChange={(e) => setName(e.target.value)} maxLength={64} aria-label="Display name" />
           <button className="btn btn-primary" disabled={!name.trim() || name === user?.display_name}>
             Save
           </button>
         </form>
+      </section>
+
+      <section className="card stack">
+        <h2 className="row" style={{ gap: 10 }}>
+          <SunMoon size={20} /> Appearance
+        </h2>
+        <div>
+          <Segmented
+            value={choice}
+            onChange={setTheme}
+            options={[
+              { value: 'system', label: 'Same as device' },
+              { value: 'light', label: 'Light' },
+              { value: 'dark', label: 'Dark' },
+            ]}
+          />
+        </div>
       </section>
 
       <section className="card">
@@ -198,7 +226,7 @@ export default function Settings() {
         {passkeys.map((p) => (
           <div className="list-item" key={p.id}>
             <div className="grow">
-              <div className="row" style={{ gap: 8 }}>
+              <div className="row wrap" style={{ gap: '4px 8px' }}>
                 <strong>{p.name}</strong>
                 {unlocksWith(p.id) && (
                   <span className="badge">
@@ -207,32 +235,35 @@ export default function Settings() {
                 )}
               </div>
               <div className="subtle">
-                Added {when(p.created_at)} · last used {when(p.last_used_at)}
+                Added {when(p.created_at)} · {used(p.last_used_at)}
               </div>
             </div>
-            {vault && !unlocksWith(p.id) && (
-              <button className="btn btn-ghost btn-sm" onClick={() => enrol(p.id)} disabled={vault.state !== 'unlocked'}>
-                Use to unlock
+            <div className="actions">
+              {vault && !unlocksWith(p.id) && (
+                <button className="btn btn-ghost btn-sm" onClick={() => enrol(p.id)} disabled={vault.state !== 'unlocked'}>
+                  Use to unlock
+                </button>
+              )}
+              <button className="icon-btn" onClick={() => setRenaming(p)} aria-label={`Rename ${p.name}`}>
+                <Pencil size={16} />
               </button>
-            )}
-            <button className="icon-btn" onClick={() => setRenaming(p)} aria-label={`Rename ${p.name}`}>
-              <Pencil size={16} />
-            </button>
-            <button
-              className="icon-btn"
-              disabled={!canRemovePasskey}
-              title={canRemovePasskey ? 'Remove' : "You can't remove your only way to sign in"}
-              onClick={() =>
-                confirm(
-                  unlocksWith(p.id)
-                    ? `Remove passkey "${p.name}"? It will no longer sign you in or unlock your diary.`
-                    : `Remove passkey "${p.name}"?`,
-                ) && attempt(() => api.deletePasskey(p.id), 'Passkey removed.')
-              }
-              aria-label={`Remove ${p.name}`}
-            >
-              <Trash2 size={16} />
-            </button>
+              <button
+                className="icon-btn"
+                disabled={!canRemovePasskey}
+                title={canRemovePasskey ? 'Remove' : "You can't remove your only way to sign in"}
+                onClick={() =>
+                  setQuestion({
+                    title: `Remove passkey “${p.name}”?`,
+                    body: `It will no longer ${[signsIn && 'sign you in', unlocksWith(p.id) && 'unlock your diary'].filter(Boolean).join(' or ') || 'be linked to your account'}.`,
+                    action: 'Remove',
+                    run: () => attempt(() => api.deletePasskey(p.id), 'Passkey removed.'),
+                  })
+                }
+                aria-label={`Remove ${p.name}`}
+              >
+                <Trash2 size={16} />
+              </button>
+            </div>
           </div>
         ))}
       </section>
@@ -248,8 +279,8 @@ export default function Settings() {
             </button>
           </div>
           <p className="subtle" style={{ marginBottom: 6 }}>
-            Your diary is encrypted with your own key. It's unlocked now and stays unlocked until the server restarts or you lock it. While it's
-            locked, nothing can read it: not the server's owner, and not your API keys or AI companions.
+            Your diary is unlocked, and stays unlocked until the server restarts or you lock it. While it's locked, nobody can read it: not the
+            server's owner, and not your AI companions.
           </p>
           {vault.unlockers.map((u) => (
             <div className="list-item" key={u.id}>
@@ -257,43 +288,50 @@ export default function Settings() {
               <div className="grow">
                 <strong>{u.kind === 'prf' ? (u.name ?? 'Passkey') : u.kind === 'passphrase' ? 'Passphrase' : 'Recovery code'}</strong>
                 <div className="subtle">
-                  {u.kind === 'recovery' ? 'Created' : 'Added'} {when(u.created_at)} · last used {when(u.last_used_at)}
+                  {u.kind === 'recovery' ? 'Created' : 'Added'} {when(u.created_at)} · {used(u.last_used_at)}
                 </div>
               </div>
-              {u.kind === 'recovery' ? (
-                <button
-                  className="btn btn-ghost btn-sm"
-                  onClick={() =>
-                    confirm('Make a new recovery code? The old one stops working.') &&
-                    attempt(async () => setRecoveryCode((await api.newRecoveryCode()).recovery_code))
-                  }
-                >
-                  New code
-                </button>
-              ) : (
-                <>
-                  {u.kind === 'passphrase' && (
-                    <button className="btn btn-ghost btn-sm" onClick={() => setSettingPassphrase(true)}>
-                      Change
-                    </button>
-                  )}
+              <div className="actions">
+                {u.kind === 'recovery' ? (
                   <button
-                    className="icon-btn"
-                    disabled={unlockMethods <= 1}
-                    title={unlockMethods <= 1 ? 'Add another passkey or passphrase first' : 'Remove'}
-                    aria-label="Remove"
+                    className="btn btn-ghost btn-sm"
                     onClick={() =>
-                      confirm(
-                        u.kind === 'prf'
-                          ? `Stop using "${u.name ?? 'this passkey'}" to unlock your diary? It can still sign you in.`
-                          : 'Remove your passphrase?',
-                      ) && attempt(() => api.removeUnlocker(u.id), 'Removed.')
+                      setQuestion({
+                        title: 'Make a new recovery code?',
+                        body: 'The old one stops working.',
+                        action: 'Make new code',
+                        run: () => attempt(async () => setRecoveryCode((await api.newRecoveryCode()).recovery_code)),
+                      })
                     }
                   >
-                    <Trash2 size={16} />
+                    New code
                   </button>
-                </>
-              )}
+                ) : (
+                  <>
+                    {u.kind === 'passphrase' && (
+                      <button className="btn btn-ghost btn-sm" onClick={() => setSettingPassphrase(true)}>
+                        Change
+                      </button>
+                    )}
+                    <button
+                      className="icon-btn"
+                      disabled={unlockMethods <= 1}
+                      title={unlockMethods <= 1 ? 'Add another passkey or passphrase first' : 'Remove'}
+                      aria-label="Remove"
+                      onClick={() =>
+                        setQuestion({
+                          title: u.kind === 'prf' ? `Stop unlocking with “${u.name ?? 'this passkey'}”?` : 'Remove your passphrase?',
+                          body: `It will no longer unlock your diary.${u.kind === 'prf' && signsIn ? ' It can still sign you in.' : ''}`,
+                          action: 'Remove',
+                          run: () => attempt(() => api.removeUnlocker(u.id), 'Removed.'),
+                        })
+                      }
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           ))}
           {!hasPassphrase && (
@@ -329,21 +367,30 @@ export default function Settings() {
             identities.map((i) => (
               <div className="list-item" key={i.id}>
                 <div className="grow">
-                  <div className="row" style={{ gap: 8 }}>
+                  <div className="row wrap" style={{ gap: '4px 8px' }}>
                     <strong>{i.label || 'Linked account'}</strong>
                     {!i.active && <span className="badge">Other provider</span>}
                   </div>
                   <div className="subtle">
-                    {new URL(i.issuer).host} · linked {when(i.created_at)} · last used {when(i.last_used_at)}
+                    {new URL(i.issuer).host} · linked {when(i.created_at)} · {used(i.last_used_at)}
                   </div>
                 </div>
-                <button
-                  className="icon-btn"
-                  onClick={() => confirm('Unlink this single sign-on account?') && attempt(() => api.unlinkSso(i.id), 'Unlinked.')}
-                  aria-label="Unlink"
-                >
-                  <Trash2 size={16} />
-                </button>
+                <div className="actions">
+                  <button
+                    className="icon-btn"
+                    onClick={() =>
+                      setQuestion({
+                        title: 'Unlink this account?',
+                        body: "It won't sign you in any more. You can link it again later.",
+                        action: 'Unlink',
+                        run: () => attempt(() => api.unlinkSso(i.id), 'Unlinked.'),
+                      })
+                    }
+                    aria-label={`Unlink ${i.label || 'account'}`}
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
               </div>
             ))
           )}
@@ -353,17 +400,16 @@ export default function Settings() {
       <section className="card">
         <div className="card-head">
           <h2 className="row" style={{ gap: 10 }}>
-            <Bot size={20} /> AI companions (MCP & API)
+            <Bot size={20} /> AI companions
           </h2>
           <button className="btn btn-soft btn-sm" onClick={() => setCreating(true)}>
             <Plus size={15} /> New key
           </button>
         </div>
         <p className="subtle" style={{ marginBottom: 10 }}>
-          Let an assistant like Claude read your diary to spot patterns and cheer you on. Connect it to the MCP endpoint at{' '}
-          <code>{window.location.origin}/mcp</code> with an API key. Each key has its own limits: read only or read & write, which parts of
-          your entries it sees, and how far back. Every key expires. The same keys and limits apply to the REST API under{' '}
-          <code>/api/entries</code> and <code>/api/summary</code>.
+          Let an assistant like Claude read your diary to spot patterns and cheer you on. Make a key for it, and choose what it can see, how
+          far back, and whether it can also write. New keys always expire. The MCP address is <code>{window.location.origin}/mcp</code>; the
+          same keys work with the REST API under <code>/api/entries</code> and <code>/api/summary</code>.
         </p>
         {keys.length === 0 ? (
           <p className="subtle">No keys yet.</p>
@@ -371,7 +417,7 @@ export default function Settings() {
           keys.map((k) => (
             <div className="list-item" key={k.id}>
               <div className="grow">
-                <div className="row wrap" style={{ gap: 8 }}>
+                <div className="row wrap" style={{ gap: '4px 8px', marginBottom: 4 }}>
                   <strong>{k.name}</strong>
                   {k.expired && <span className="badge danger">Expired</span>}
                   {describeKey(k.permissions).map((d) => (
@@ -381,26 +427,35 @@ export default function Settings() {
                   ))}
                 </div>
                 <div className="subtle">
-                  <code>{k.prefix}…</code> · created {when(k.created_at)} · last used {when(k.last_used_at)} ·{' '}
+                  <code>{k.prefix}…</code> · created {when(k.created_at)} · {used(k.last_used_at)} ·{' '}
                   {k.calls_7d === 1 ? '1 call' : `${k.calls_7d} calls`} this week ·{' '}
                   {k.expires_at == null ? 'never expires' : `${k.expired ? 'expired' : 'expires'} ${when(k.expires_at)}`}
                 </div>
               </div>
-              <button className="icon-btn" onClick={() => setActivityKey(k)} aria-label={`Activity for ${k.name}`} title="What it did">
-                <Activity size={16} />
-              </button>
-              {!k.expired && (
-                <button className="icon-btn" onClick={() => setEditingKey(k)} aria-label={`Change ${k.name}`}>
-                  <Pencil size={16} />
+              <div className="actions">
+                <button className="icon-btn" onClick={() => setActivityKey(k)} aria-label={`Activity for ${k.name}`} title="What it did">
+                  <Activity size={16} />
                 </button>
-              )}
-              <button
-                className="icon-btn"
-                onClick={() => confirm(`Revoke key "${k.name}"? Anything using it will stop working.`) && attempt(() => api.deleteApiKey(k.id), 'Key revoked.')}
-                aria-label={`Revoke ${k.name}`}
-              >
-                <Trash2 size={16} />
-              </button>
+                {!k.expired && (
+                  <button className="icon-btn" onClick={() => setEditingKey(k)} aria-label={`Change ${k.name}`}>
+                    <Pencil size={16} />
+                  </button>
+                )}
+                <button
+                  className="icon-btn"
+                  onClick={() =>
+                    setQuestion({
+                      title: `Revoke key “${k.name}”?`,
+                      body: 'Anything using it will stop working. Its activity log is deleted too.',
+                      action: 'Revoke',
+                      run: () => attempt(() => api.deleteApiKey(k.id), 'Key revoked.'),
+                    })
+                  }
+                  aria-label={`Revoke ${k.name}`}
+                >
+                  <Trash2 size={16} />
+                </button>
+              </div>
             </div>
           ))
         )}
@@ -411,8 +466,8 @@ export default function Settings() {
           <ShieldCheck size={20} /> Privacy & data
         </h2>
         <p className="subtle">
-          Every entry is encrypted with XChaCha20-Poly1305 under your own key before it reaches the database. That key is stored only in
-          wrapped form, so a stolen disk or backup can't be read without your passkey, passphrase or recovery code.
+          Every entry is encrypted with your own key before it's saved (XChaCha20-Poly1305), and that key is itself kept locked. A stolen disk
+          or backup can't be read without your passkey, passphrase or recovery code.
         </p>
         <div className="row wrap">
           <a className="btn btn-soft" href={api.exportUrl} download="tidemark-export.json">
@@ -469,7 +524,7 @@ export default function Settings() {
         <Modal onClose={() => setNewKey(null)}>
           <div className="stack">
             <h2>Your new key</h2>
-            <div className="alert info">Copy it now. For your safety it's only shown once and stored as a hash.</div>
+            <div className="alert info">Copy it now. For your safety, it's only shown this once.</div>
             <div className="secret-box">
               <div className="code">{newKey.key}</div>
               <CopyButton text={newKey.key} />
@@ -479,6 +534,29 @@ export default function Settings() {
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button className="btn btn-primary" onClick={() => setNewKey(null)}>
                 Done
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {question && (
+        <Modal onClose={() => setQuestion(null)}>
+          <div className="stack">
+            <h2>{question.title}</h2>
+            {question.body && <p className="muted">{question.body}</p>}
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn btn-ghost" onClick={() => setQuestion(null)}>
+                Cancel
+              </button>
+              <button
+                className="btn btn-danger"
+                onClick={() => {
+                  setQuestion(null)
+                  question.run()
+                }}
+              >
+                {question.action}
               </button>
             </div>
           </div>
@@ -496,10 +574,11 @@ export default function Settings() {
               busy={savingPassphrase}
               onSubmit={async (p) => {
                 setSavingPassphrase(true)
-                await attempt(() => api.setPassphrase(p), hasPassphrase ? 'Passphrase changed.' : 'Passphrase added.')
+                const ok = await attempt(() => api.setPassphrase(p), hasPassphrase ? 'Passphrase changed.' : 'Passphrase added.')
                 setSavingPassphrase(false)
-                setSettingPassphrase(false)
+                if (ok) setSettingPassphrase(false)
               }}
+              onCancel={() => setSettingPassphrase(false)}
             />
           </div>
         </Modal>
@@ -526,7 +605,7 @@ export default function Settings() {
             }}
           >
             <h2>Rename passkey</h2>
-            <input className="input" name="name" defaultValue={renaming.name} maxLength={64} autoFocus />
+            <input className="input" name="name" aria-label="Name" defaultValue={renaming.name} maxLength={64} required autoFocus />
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="btn btn-ghost" onClick={() => setRenaming(null)}>
                 Cancel

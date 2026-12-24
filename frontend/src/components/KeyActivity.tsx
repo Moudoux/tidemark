@@ -9,6 +9,10 @@ const day = (s?: string) => (s && /^\d{4}-\d{2}-\d{2}$/.test(s) ? fmtShort(s) : 
 const range = (from?: string, to?: string) => (from && to ? ` from ${day(from)} to ${day(to)}` : from ? ` since ${day(from)}` : '')
 const timeFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
+/** Field names the way the app writes them. */
+const FIELD_NAMES: Record<string, string> = { emotions: 'feelings', sentiment: 'good/mixed/bad', highlight_sentiment: 'highlight good/mixed/bad' }
+const fieldName = (f: string) => FIELD_NAMES[f] ?? f.replaceAll('_', ' ')
+
 /** What each tool or route does, for calls without details. */
 const LABELS: Record<string, string> = {
   get_context: 'Read today and recent days',
@@ -35,7 +39,7 @@ function describe(c: KeyCall): string {
   const d = c.detail
   if (!d) return `${LABELS[c.tool] ?? c.tool} (no details: your diary was locked)`
   const n = d.entries != null ? ` (${plural(d.entries, 'entry', 'entries')})` : ''
-  const fields = d.fields?.length ? `: ${d.fields.join(', ')}` : ''
+  const fields = d.fields?.length ? `: ${d.fields.map(fieldName).join(', ')}` : ''
   switch (c.tool) {
     case 'get_context':
       return `Read today and the last 7 days${n}`

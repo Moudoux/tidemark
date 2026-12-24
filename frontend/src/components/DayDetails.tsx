@@ -1,4 +1,4 @@
-import { Minus, Plus } from 'lucide-react'
+import { ChevronDown, Minus, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { api, type DayFields, type Entry, type Sentiment } from '../lib/api'
 import { ACTIVITIES, EMOTIONS, SCALES, cap } from '../lib/moods'
@@ -41,8 +41,13 @@ export function DayDetails({ date, entry, onChange }: { date: string; entry: Ent
 
   return (
     <details className="card day-details">
-      <summary>Day details</summary>
-      <div className="stack" style={{ gap: 22, marginTop: 18 }}>
+      <summary>
+        <span>
+          Day details <span className="subtle">· sleep, gratitude, tags</span>
+        </span>
+        <ChevronDown size={17} aria-hidden />
+      </summary>
+      <div className="stack" style={{ gap: 22 }}>
         <div className="field">
           <span className="field-title">Hours of sleep</span>
           <div className="row">

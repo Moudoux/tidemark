@@ -1,20 +1,28 @@
 import { ArrowLeft, ChevronLeft, ChevronRight, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
-import { Modal, Spinner } from '../components/Controls'
+import { Navigate, useNavigate, useParams } from 'react-router-dom'
+import { LoadError, Modal, Spinner } from '../components/Controls'
 import { MoodFace } from '../components/MoodFace'
 import { ApiError, api, type Entry } from '../lib/api'
-import { addDays, fmtLong, today } from '../lib/dates'
+import { addDays, fmtLong, isDay, today } from '../lib/dates'
 import { SCALES, cap, dayMood } from '../lib/moods'
 import { ActivityIcon } from '../components/ActivityIcon'
 import { DayPanel } from '../components/DayPanel'
 
 export default function EntryView() {
-  const { date = today() } = useParams()
+  const { date = '' } = useParams()
+  return isDay(date) ? <DayPage date={date} /> : <Navigate to="/" replace />
+}
+
+/** Whether there's a page of the app to go back to (not when a day was opened directly). */
+const opened = () => ((window.history.state as { idx?: number } | null)?.idx ?? 0) > 0
+
+function DayPage({ date }: { date: string }) {
   const navigate = useNavigate()
   const [entry, setEntry] = useState<Entry | null | undefined>(undefined)
   const [confirm, setConfirm] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let alive = true
@@ -31,11 +39,11 @@ export default function EntryView() {
     return () => {
       alive = false
     }
-  }, [date])
+  }, [date, attempt])
 
   const nav = (
     <div className="row" style={{ justifyContent: 'space-between' }}>
-      <button className="btn btn-ghost btn-sm" onClick={() => navigate(-1)}>
+      <button className="btn btn-ghost btn-sm" onClick={() => (opened() ? navigate(-1) : navigate('/journal'))}>
         <ArrowLeft size={16} /> Back
       </button>
       <div className="row">
@@ -54,7 +62,7 @@ export default function EntryView() {
       <div className="stack">
         {nav}
         {error ? (
-          <div className="alert">{error}</div>
+          <LoadError error={error} onRetry={() => setAttempt((n) => n + 1)} />
         ) : (
           <div className="empty">
             <Spinner />
@@ -70,8 +78,8 @@ export default function EntryView() {
   return (
     <div className="stack rise">
       {nav}
-      <div className="row" style={{ gap: 16 }}>
-        {entry && <MoodFace mood={entry.mood} size={52} />}
+      <div className="row" style={{ gap: 14 }}>
+        {entry && <MoodFace mood={entry.mood} size={44} />}
         <div style={{ flex: 1, minWidth: 0 }}>
           <h1>{fmtLong(date)}</h1>
           <span className="subtle">{entry ? dayMood(entry.mood).label : 'Nothing noted for this day'}</span>
@@ -83,9 +91,15 @@ export default function EntryView() {
         )}
       </div>
 
+      {error && (
+        <div className="alert" role="alert">
+          {error}
+        </div>
+      )}
+
       <DayPanel key={date} date={date} entry={entry} onChange={(d, e) => d === date && setEntry(e)}>
         {hasOwn && (
-          <div className="card stack" style={{ gap: 26 }}>
+          <div className="card stack" style={{ gap: 24 }}>
             {(metrics.length > 0 || entry.sleep_hours != null) && (
               <div className="metric-pills">
                 {metrics.map((k) => (
@@ -161,8 +175,13 @@ export default function EntryView() {
               <button
                 className="btn btn-danger"
                 onClick={async () => {
-                  await api.deleteEntry(entry.date)
-                  navigate('/journal')
+                  try {
+                    await api.deleteEntry(entry.date)
+                    navigate('/journal')
+                  } catch (e) {
+                    setConfirm(false)
+                    setError(e instanceof Error ? e.message : String(e))
+                  }
                 }}
               >
                 Delete

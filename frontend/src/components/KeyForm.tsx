@@ -64,7 +64,7 @@ export function KeyForm({
       </div>
       <div className="field">
         <span className="field-title">What it can see</span>
-        <span className="field-hint">Your mood is always included. Anything you leave out looks empty to the assistant, and it can't change it. Without Emotions it doesn't see “I feel…” notes, and without Journal no journal notes or text you add to a feeling.</span>
+        <span className="field-hint">Tap to leave something out: it then looks empty to the assistant, which can't change it either. Your overall mood is always included. Leaving out Feelings also hides “I feel…” notes. Leaving out Journal also hides text you add to a feeling.</span>
         <ChipPicker options={FIELDS} selected={visible} onChange={setVisible} render={(f) => FIELD_LABELS[f as KeyField]} allowCustom={false} />
       </div>
       <div className="field">

@@ -50,7 +50,13 @@ export const eachDay = (from: string, to: string) => {
 
 export const fmt = (s: string, opts: Intl.DateTimeFormatOptions) => fromISO(s).toLocaleDateString(undefined, opts)
 
-export const fmtLong = (s: string) => fmt(s, { weekday: 'long', month: 'long', day: 'numeric' })
+/** The year, for days that aren't in this one. */
+const withYear = (s: string): Intl.DateTimeFormatOptions => (s.slice(0, 4) === today().slice(0, 4) ? {} : { year: 'numeric' })
+
+/** Whether it's a real day written YYYY-MM-DD (an address can hold anything). */
+export const isDay = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && toISO(fromISO(s)) === s
+
+export const fmtLong = (s: string) => fmt(s, { weekday: 'long', month: 'long', day: 'numeric', ...withYear(s) })
 export const fmtShort = (s: string) => fmt(s, { month: 'short', day: 'numeric' })
 
 export const relativeDay = (s: string) => {

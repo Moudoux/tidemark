@@ -63,7 +63,7 @@ const SENTIMENT: Record<Sentiment | Feel, { icon: LucideIcon; label: string }> =
   bad: { icon: CloudRain, label: 'Bad' },
   positive: { icon: Sun, label: 'Good' },
   neutral: { icon: CloudSun, label: 'Mixed' },
-  negative: { icon: CloudRain, label: 'Hard' },
+  negative: { icon: CloudRain, label: 'Bad' },
 }
 
 export function SentimentLabel({ sentiment, size = 15 }: { sentiment: Sentiment | Feel; size?: number }) {

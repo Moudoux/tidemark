@@ -80,7 +80,7 @@ export function Composer({
         setActivities([])
         setTime('')
         setOpen(null)
-        box.current?.focus()
+        if (window.matchMedia('(pointer: fine)').matches) box.current?.focus()
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -126,7 +126,12 @@ export function Composer({
         <div className="chips">
           {kind !== 'feeling' && expander('emotions', 'Feelings', emotions)}
           {expander('activities', 'Activities', activities)}
-          {showTime && <input type="time" className="input time-input" aria-label="Time (optional)" value={time} onChange={(e) => setTime(e.target.value)} />}
+          {showTime && (
+            <label className="time-field">
+              Time
+              <input type="time" className="input time-input" value={time} onChange={(e) => setTime(e.target.value)} />
+            </label>
+          )}
         </div>
         <div className="row">
           {onCancel && (

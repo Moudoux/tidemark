@@ -170,7 +170,7 @@ export function DayPanel({
         <Modal onClose={() => setDeleting(null)}>
           <div className="stack">
             <h2>Delete this?</h2>
-            <p className="muted event-text">{deleting.text ?? deleting.emotions.map(cap).join(', ')}</p>
+            <p className="muted event-text clamp">{deleting.text ?? deleting.emotions.map(cap).join(', ')}</p>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button className="btn btn-ghost" onClick={() => setDeleting(null)}>
                 Keep it

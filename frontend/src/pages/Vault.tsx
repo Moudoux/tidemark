@@ -1,9 +1,9 @@
 // First sign-in: choose how to unlock the diary. Once locked (server restart or "Lock now"): unlock it.
 // How this works is described in docs/encryption-design.md.
 
-import { ArrowLeft, Check, Copy, Download, Fingerprint, KeyRound, LifeBuoy, Lock, LogOut, ShieldCheck } from 'lucide-react'
+import { ArrowLeft, Download, Fingerprint, KeyRound, LifeBuoy, Lock, LogOut, ShieldCheck } from 'lucide-react'
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Modal, Spinner } from '../components/Controls'
+import { CopyButton, Modal, Spinner } from '../components/Controls'
 import { api, type VaultInfo, type VaultResult } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { addUnlockPasskey, passkeysSupported, vaultWithPasskey } from '../lib/webauthn'
@@ -13,7 +13,6 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 /** Shows a new recovery code once and makes sure it was saved. */
 export function RecoveryCode({ code, onDone, doneLabel = 'Continue' }: { code: string; onDone: () => void; doneLabel?: string }) {
   const [saved, setSaved] = useState(false)
-  const [copied, setCopied] = useState(false)
   const download = () => {
     const text = `Tidemark recovery code\n${window.location.origin}\n\n${code}\n\nIt unlocks your diary if you lose your passkeys and passphrase. Keep it somewhere safe and offline.\n`
     const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }))
@@ -30,20 +29,10 @@ export function RecoveryCode({ code, onDone, doneLabel = 'Continue' }: { code: s
         even the server's owner. It's shown only once.
       </p>
       <div className="recovery-code" aria-label="Recovery code">
-        {code}
+        <span>{code}</span>
       </div>
       <div className="row wrap" style={{ justifyContent: 'center' }}>
-        <button
-          type="button"
-          className="btn btn-soft btn-sm"
-          onClick={async () => {
-            await navigator.clipboard.writeText(code)
-            setCopied(true)
-            setTimeout(() => setCopied(false), 1500)
-          }}
-        >
-          {copied ? <Check size={15} /> : <Copy size={15} />} {copied ? 'Copied' : 'Copy'}
-        </button>
+        <CopyButton text={code} />
         <button type="button" className="btn btn-soft btn-sm" onClick={download}>
           <Download size={15} /> Download
         </button>
@@ -64,11 +53,14 @@ export function PassphraseForm({
   minChars,
   submitLabel,
   onSubmit,
+  onCancel,
   busy,
 }: {
   minChars: number
   submitLabel: string
   onSubmit: (passphrase: string) => void
+  /** Shows a cancel button, in a dialog. */
+  onCancel?: () => void
   busy: boolean
 }) {
   const [pass, setPass] = useState('')
@@ -104,9 +96,20 @@ export function PassphraseForm({
         disk can try guesses offline, so make it strong.
       </p>
       {again && !same && <div className="alert">The two passphrases don't match.</div>}
-      <button className="btn btn-primary btn-lg btn-block" disabled={busy || !long || !same}>
-        <KeyRound size={18} /> {busy ? 'Securing your diary…' : submitLabel}
-      </button>
+      {onCancel ? (
+        <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="btn btn-ghost" onClick={onCancel}>
+            Cancel
+          </button>
+          <button className="btn btn-primary" disabled={busy || !long || !same}>
+            {busy ? 'Saving…' : submitLabel}
+          </button>
+        </div>
+      ) : (
+        <button className="btn btn-primary btn-lg btn-block" disabled={busy || !long || !same}>
+          <KeyRound size={18} /> {busy ? 'Securing your diary…' : submitLabel}
+        </button>
+      )}
     </form>
   )
 }

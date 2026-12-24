@@ -1,6 +1,7 @@
 import { BarChart3, BookOpen, Home, Moon, Plus, Settings, Sun } from 'lucide-react'
-import { NavLink, Outlet, useNavigate } from 'react-router-dom'
-import { useTheme } from '../lib/theme'
+import { useLayoutEffect } from 'react'
+import { NavLink, Outlet, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
+import { setTheme, useTheme } from '../lib/theme'
 
 const NAV = [
   { to: '/', label: 'Today', icon: Home, end: true },
@@ -11,7 +12,13 @@ const NAV = [
 
 export function Layout() {
   const navigate = useNavigate()
-  const { theme, toggle } = useTheme()
+  const { theme } = useTheme()
+  const { pathname } = useLocation()
+  const how = useNavigationType()
+  // A page opened from halfway down another one starts at its top. Going back keeps the browser's place.
+  useLayoutEffect(() => {
+    if (how !== 'POP') window.scrollTo(0, 0)
+  }, [pathname, how])
   // Home puts the cursor in its box each time this changes.
   const add = () => navigate('/', { state: { focus: Date.now() } })
   return (
@@ -32,7 +39,7 @@ export function Layout() {
           <Plus size={16} /> Add something
         </button>
         <div className="spacer" />
-        <button className="nav-link btn-ghost" style={{ border: 0, background: 'none', cursor: 'pointer' }} onClick={toggle}>
+        <button className="nav-link btn-ghost" style={{ border: 0, background: 'none', cursor: 'pointer' }} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
           {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
           {theme === 'dark' ? 'Light mode' : 'Dark mode'}
         </button>
