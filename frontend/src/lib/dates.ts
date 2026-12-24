@@ -59,6 +59,9 @@ export const isDay = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && toISO(fromI
 export const fmtLong = (s: string) => fmt(s, { weekday: 'long', month: 'long', day: 'numeric', ...withYear(s) })
 export const fmtShort = (s: string) => fmt(s, { month: 'short', day: 'numeric' })
 
+/** Like `fmtShort`, where nothing else says which year it is. */
+export const fmtDate = (s: string) => fmt(s, { month: 'short', day: 'numeric', ...withYear(s) })
+
 export const relativeDay = (s: string) => {
   const t = today()
   if (s === t) return 'Today'

@@ -18,7 +18,7 @@ export function KeyForm({
   onCancel,
 }: {
   editing?: ApiKey
-  onSubmit: (name: string, permissions: KeyPermissions, expiresAt: number) => void
+  onSubmit: (name: string, permissions: KeyPermissions, expiresAt: number) => Promise<unknown>
   onCancel: () => void
 }) {
   const start = editing?.permissions
@@ -27,15 +27,19 @@ export function KeyForm({
   const [visible, setVisible] = useState<string[]>(FIELDS.filter((f) => !start?.hidden.includes(f)))
   const [history, setHistory] = useState<string>(start?.history_days == null ? 'all' : String(start.history_days))
   const [expiry, setExpiry] = useState<Expiry>('90')
+  // One press makes one key: a second would replace the first on screen, never to be shown again.
+  const [busy, setBusy] = useState(false)
   // A window set through the API that the buttons don't offer stays selectable.
   const historyOptions = HISTORY.includes(history as History) ? [...HISTORY] : [...HISTORY, history]
 
   return (
     <form
       className="stack"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault()
-        onSubmit(
+        if (busy) return
+        setBusy(true)
+        await onSubmit(
           name,
           {
             write: write === 'write',
@@ -44,6 +48,7 @@ export function KeyForm({
           },
           Math.floor(Date.now() / 1000) + Number(expiry) * 86_400,
         )
+        setBusy(false)
       }}
     >
       <h2>{editing ? 'Change API key' : 'New API key'}</h2>
@@ -91,7 +96,7 @@ export function KeyForm({
         <button type="button" className="btn btn-ghost" onClick={onCancel}>
           Cancel
         </button>
-        <button className="btn btn-primary" disabled={!name.trim()}>
+        <button className="btn btn-primary" disabled={busy || !name.trim()}>
           {editing ? 'Save' : 'Create key'}
         </button>
       </div>

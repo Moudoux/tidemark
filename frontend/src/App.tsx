@@ -1,5 +1,5 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
-import { Spinner } from './components/Controls'
+import { LoadError, Spinner } from './components/Controls'
 import { Layout } from './components/Layout'
 import { AuthProvider, useAuth } from './lib/auth'
 import EntryView from './pages/EntryView'
@@ -11,11 +11,11 @@ import Settings from './pages/Settings'
 import Vault from './pages/Vault'
 
 function Gate() {
-  const { status } = useAuth()
+  const { status, statusError, refresh } = useAuth()
   if (!status) {
     return (
       <div className="center-screen">
-        <Spinner />
+        {statusError ? <LoadError error={statusError} onRetry={refresh} /> : <Spinner />}
       </div>
     )
   }

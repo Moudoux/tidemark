@@ -28,6 +28,7 @@ function DayPage({ date }: { date: string }) {
     let alive = true
     setEntry(undefined)
     setError(null)
+    setConfirm(false) // It asked about the day before this one.
     api
       .entry(date)
       .then((e) => alive && setEntry(e))

@@ -1,11 +1,11 @@
 import { Lock } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { ApiError, api, type ApiKey, type KeyCall } from '../lib/api'
-import { fmtShort } from '../lib/dates'
+import { fmtDate } from '../lib/dates'
 import { Spinner } from './Controls'
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
-const day = (s?: string) => (s && /^\d{4}-\d{2}-\d{2}$/.test(s) ? fmtShort(s) : (s ?? ''))
+const day = (s?: string) => (s && /^\d{4}-\d{2}-\d{2}$/.test(s) ? fmtDate(s) : (s ?? ''))
 const range = (from?: string, to?: string) => (from && to ? ` from ${day(from)} to ${day(to)}` : from ? ` since ${day(from)}` : '')
 const timeFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 

@@ -437,8 +437,7 @@ async fn run_tool(
         "add_event" => {
             auth.require_write()?;
             let date = date_or(args, today)?;
-            let mut ev: Event = serde_json::from_value(without_date(args).into())
-                .map_err(|e| AppError::BadRequest(format!("invalid event: {e}")))?;
+            let mut ev: Event = entries::from_client(&without_date(args).into())?;
             if ev.time.is_none() && date == today {
                 ev.time = Some(time);
             }

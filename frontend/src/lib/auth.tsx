@@ -15,6 +15,8 @@ const redeemLink = () =>
 
 interface AuthCtx {
   status: AuthStatus | null
+  /** Why there's no status, if asking for it failed. */
+  statusError: string | null
   /** Why a sign-in link didn't work, if one was used. */
   linkError: string | null
   user: User | null
@@ -26,13 +28,17 @@ const Ctx = createContext<AuthCtx | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(null)
   const [linkError, setLinkError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
+    setStatusError(null)
     try {
       setStatus(await api.status())
-    } catch {
-      setStatus({ setup_required: false, setup_token_required: false, passkey_login: true, sso: null, authenticated: false, user: null, vault: null })
+    } catch (e) {
+      // Not the sign-in page: nobody was signed out. Nor the old status, after signing out or locking.
+      setStatus(null)
+      setStatusError(e instanceof Error ? e.message : String(e))
     }
   }, [])
 
@@ -52,7 +58,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const setUser = (u: User) => setStatus((s) => (s ? { ...s, user: u } : s))
 
-  return <Ctx.Provider value={{ status, linkError, user: status?.user ?? null, refresh, setUser }}>{children}</Ctx.Provider>
+  return <Ctx.Provider value={{ status, statusError, linkError, user: status?.user ?? null, refresh, setUser }}>{children}</Ctx.Provider>
 }
 
 export function useAuth() {

@@ -139,6 +139,8 @@ export function Segmented<T extends string>({
  * containing block, and the backdrop would cover only that page. */
 export function Modal({ children, onClose }: { children: ReactNode; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null)
+  // Read before a field in the dialog takes the focus.
+  const [opener] = useState(() => document.activeElement)
   // Only a press that starts outside closes it, not selecting text and letting go there.
   const pressedOutside = useRef(false)
   const close = useRef(onClose)
@@ -146,18 +148,24 @@ export function Modal({ children, onClose }: { children: ReactNode; onClose: () 
     close.current = onClose
   })
   useEffect(() => {
-    const opener = document.activeElement
-    if (!box.current?.contains(opener)) box.current?.focus()
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close.current()
+    if (!box.current?.contains(document.activeElement)) box.current?.focus()
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && !e.isComposing && close.current()
     document.addEventListener('keydown', onKey)
-    // The page behind stays where it is.
+    // The page behind stays where it is, and out of reach of the Tab key.
+    const page = document.getElementById('root')!
     const { overflow } = document.body.style
     document.body.style.overflow = 'hidden'
+    page.inert = true
     return () => {
       document.removeEventListener('keydown', onKey)
       document.body.style.overflow = overflow
+      page.inert = false
+      // Back to the button that opened it, unless another dialog took over.
+      queueMicrotask(() => {
+        if (opener instanceof HTMLElement && !document.querySelector('.modal')) opener.focus({ preventScroll: true })
+      })
     }
-  }, [])
+  }, [opener])
   return createPortal(
     <div
       className="modal-backdrop"

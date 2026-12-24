@@ -124,16 +124,17 @@ function Shell({ children }: { children: ReactNode }) {
 
 function SignOut() {
   const { refresh } = useAuth()
+  const [failed, setFailed] = useState(false)
   return (
     <button
       className="link-btn row"
       style={{ gap: 6 }}
-      onClick={async () => {
-        await api.logout()
-        await refresh()
+      onClick={() => {
+        setFailed(false)
+        api.logout().then(refresh, () => setFailed(true))
       }}
     >
-      <LogOut size={14} /> Sign out
+      <LogOut size={14} /> {failed ? "Couldn't sign out. Try again" : 'Sign out'}
     </button>
   )
 }
@@ -426,7 +427,14 @@ export default function Vault() {
   const [info, setInfo] = useState<VaultInfo | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  const load = () => api.vault().then(setInfo, (e) => setError(message(e)))
+  const load = () =>
+    api.vault().then(
+      (i) => {
+        setInfo(i)
+        setError(null)
+      },
+      (e) => setError(message(e)),
+    )
   useEffect(() => {
     load()
   }, [status?.vault])
@@ -436,6 +444,9 @@ export default function Vault() {
       <Shell>
         <div className="alert">{error}</div>
         <div className="vault-foot">
+          <button className="link-btn" onClick={load}>
+            Try again
+          </button>
           <SignOut />
         </div>
       </Shell>
