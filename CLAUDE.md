@@ -9,7 +9,8 @@ Features, settings, API and layout are in `README.md`; the encryption design is 
   done. oxlint's `set-state-in-effect` warnings are known; don't add new kinds.
 - `just dev`: backend on :8080 and Vite on :5173. `just audit` checks dependencies.
 - One test: `cd backend && cargo test --locked <name>`.
-- Pushing to `main` publishes the `latest` image (`.github/workflows/docker.yml`). Deploying it is separate.
+- Pushing to `main` publishes the `latest` image once the tests pass, then deploys it to the Pi
+  (`.github/workflows/docker.yml`).
 
 ## Private data
 

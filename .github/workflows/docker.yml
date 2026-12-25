@@ -18,8 +18,11 @@ concurrency:
 # Each platform builds on its own runner in parallel (cross-compiled with
 # tonistiigi/xx, no QEMU), is pushed by digest, and `merge` then publishes one
 # multi-arch tag. Layer caches are per platform, so a source-only change only
-# recompiles the tidemark crate.
+# recompiles the tidemark crate. No tag is published unless the tests pass.
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build:
     runs-on: ubuntu-latest
     strategy:
@@ -81,7 +84,7 @@ jobs:
   merge:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    needs: build
+    needs: [test, build]
     steps:
       - name: Prepare
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
@@ -123,3 +126,15 @@ jobs:
 
       - name: Inspect
         run: docker buildx imagetools inspect "${IMAGE}:${{ steps.meta.outputs.version }}"
+
+  # Has my Raspberry Pi run the new image: a workflow in system-config looks it up by its commit,
+  # checks it and pins it. BUMP_TOKEN can only trigger workflows there. Skipped in forks.
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Moudoux/tidemark'
+    runs-on: ubuntu-latest
+    needs: [test, merge]
+    permissions: {}
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.BUMP_TOKEN }}
+        run: gh workflow run bump-image.yml -R Moudoux/system-config --ref master -f app=tidemark -f commit="$GITHUB_SHA"

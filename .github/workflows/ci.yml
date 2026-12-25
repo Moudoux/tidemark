@@ -1,9 +1,8 @@
 name: CI
 
+# Called by docker.yml, which runs it for every push to main, tag and pull request.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
 
 permissions:
   contents: read

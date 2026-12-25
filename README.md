@@ -260,4 +260,4 @@ frontend/   React + Vite + TypeScript, recharts
 Dockerfile  cross-compiled static musl binary on distroless (amd64, arm64)
 ```
 
-CI (`.github/workflows/`) runs lint and tests on every push and PR. It builds the multi-arch image and pushes it to `ghcr.io/moudoux/tidemark` on `main` (tag `latest`) and on `v*` tags (semver tags).
+CI (`.github/workflows/`) runs lint and tests on every push to `main`, `v*` tag and PR. It builds the multi-arch image and, once they pass, publishes it to `ghcr.io/moudoux/tidemark` on `main` (tag `latest`) and on `v*` tags (semver tags).
