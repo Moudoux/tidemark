@@ -7,14 +7,14 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -t tidemark .
 
 # Rust as in rust-toolchain.toml (which the image doesn't read).
-ARG RUST_VERSION=1.100.1
+ARG RUST_VERSION=1.101.0
 ARG NODE_VERSION=26
 ARG XX_VERSION=1.10.0
 
 # ---------- frontend ----------
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS web
 WORKDIR /web
-RUN npm install -g pnpm@12.29.0
+RUN npm install -g pnpm@12.30.1
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
     pnpm install --frozen-lockfile
